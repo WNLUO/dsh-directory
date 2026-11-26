@@ -461,11 +461,13 @@ async fn token_handler(
         .trim()
         .to_string();
     let env = normalize_env(body.get("env").and_then(Value::as_str)).to_string();
+    let notification_preferences = body.get("notificationPreferences").cloned();
     let entry = PushEntry {
         token,
         platform,
         env,
         updated_at: now_secs(),
+        notification_preferences,
     };
     let mut inner = state.inner.write().await;
     if let Err(error) = inner.upsert_push_token(&instance_id, &device_id, entry, &state.limits) {
@@ -521,6 +523,19 @@ async fn send_handler(
         .unwrap_or("")
         .to_string();
     let interaction = body.get("interaction").cloned();
+    let workspace_id = body
+        .get("workspaceId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // 事件类别（completed / failed / pending）决定每台手机按哪种偏好放行。缺省视为「不认识」，
+    // 按默认全开处理：老插件不带这一格，不能因此把通知全掐掉。
+    let kind = match body.get("kind").and_then(Value::as_str).map(str::trim) {
+        Some(value @ ("completed" | "failed" | "pending")) => value.to_string(),
+        _ if !category.is_empty() => "pending".to_string(),
+        _ => String::new(),
+    };
 
     let mut inner = state.inner.write().await;
     if !inner.push_allowed(&instance_id) {
@@ -529,7 +544,11 @@ async fn send_handler(
             json!({ "ok": false, "error": "too many pushes" }),
         );
     }
-    let targets = inner.push_targets_of(&instance_id, &device_id);
+    let targets: Vec<(String, PushEntry)> = inner
+        .push_targets_of(&instance_id, &device_id)
+        .into_iter()
+        .filter(|(_, entry)| entry.allows(&kind, &workspace_id, &session_id))
+        .collect();
     drop(inner);
 
     if targets.is_empty() {
@@ -543,6 +562,9 @@ async fn send_handler(
         &category,
         interaction.as_ref(),
     );
+    if !workspace_id.is_empty() {
+        payload["workspaceId"] = json!(workspace_id);
+    }
     fit_payload(&mut payload);
     let targets_len = targets.len();
     let task_state = state.clone();
@@ -745,5 +767,34 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
         let before = serde_json::to_string(&payload).unwrap();
         fit_payload(&mut payload);
         assert_eq!(serde_json::to_string(&payload).unwrap(), before);
+    }
+
+    /// 每台手机的偏好按会话 → 工作区 → 全局继承；没报过偏好一律放行。
+    #[test]
+    fn notification_preferences_resolve_per_scope() {
+        let base = |prefs: Option<Value>| PushEntry {
+            token: "t".into(),
+            platform: "ios".into(),
+            env: "production".into(),
+            updated_at: 0,
+            notification_preferences: prefs,
+        };
+        // 没报过：任何事件都放行（老手机兼容口径）。
+        assert!(base(None).allows("completed", "", "s1"));
+        let entry = base(Some(json!({
+            "completed": false,
+            "workspaces": { "w1": { "pending": false } },
+            "sessions": { "s1": { "pending": true } },
+        })));
+        // 全局关完成：没有更细覆盖的会话跟着关。
+        assert!(!entry.allows("completed", "", "s2"));
+        // 会话级覆盖压过全局。
+        assert!(entry.allows("pending", "w1", "s1"));
+        // 工作区覆盖压过全局（别的会话）。
+        assert!(!entry.allows("pending", "w1", "s2"));
+        // 没被覆盖的事件落到全局缺省（默认开）。
+        assert!(entry.allows("failed", "w1", "s2"));
+        // 工作区 id 为空时不查工作区层，直接落到全局。
+        assert!(entry.allows("pending", "", "s2"));
     }
 }

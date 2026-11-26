@@ -12,6 +12,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// 一台手机在某个实例上的推送令牌。
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -21,6 +22,39 @@ pub struct PushEntry {
     /// 这条令牌属于苹果的哪个环境：`production` / `sandbox`。
     pub env: String,
     pub updated_at: u64,
+    /// 这台手机上报的任务提醒偏好（全局 / 工作区 / 会话三级）。
+    ///
+    /// 离线时推送由苹果直接显示、App 来不及本地过滤，所以「该不该弹」只能在这一层按每台手机
+    /// 自己的偏好判。`None` = 这台手机还没报过，按默认全开处理（老安装包的兼容口径）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_preferences: Option<Value>,
+}
+
+impl PushEntry {
+    /// 这条令牌该不该收某类事件：会话 → 工作区 → 全局 → 默认开启。
+    ///
+    /// 与 App 原生侧 `NotificationPreferences` 同一套继承，字段形状也同一份（`completed` /
+    /// `failed` / `pending` 直放根，`workspaces` / `sessions` 是 `{id: {事件: 布尔}}`）。
+    /// 没报过偏好（`None`）一律放行，别让老手机收不到通知。
+    pub fn allows(&self, kind: &str, workspace_id: &str, session_id: &str) -> bool {
+        let Some(prefs) = self.notification_preferences.as_ref() else {
+            return true;
+        };
+        let flag = |scope_value: Option<&Value>| -> Option<bool> {
+            scope_value
+                .and_then(|scope| scope.get(kind))
+                .and_then(Value::as_bool)
+        };
+        if let Some(value) = flag(prefs.get("sessions").and_then(|scope| scope.get(session_id))) {
+            return value;
+        }
+        if !workspace_id.is_empty() {
+            if let Some(value) = flag(prefs.get("workspaces").and_then(|scope| scope.get(workspace_id))) {
+                return value;
+            }
+        }
+        flag(Some(prefs)).unwrap_or(true)
+    }
 }
 
 pub type PushKey = (String, String);

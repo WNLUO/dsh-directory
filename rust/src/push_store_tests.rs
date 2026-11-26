@@ -14,6 +14,7 @@ fn entry(token: &str, env: &str, updated_at: u64) -> PushEntry {
         platform: "ios".into(),
         env: env.into(),
         updated_at,
+        notification_preferences: None,
     }
 }
 
@@ -98,6 +99,28 @@ fn malformed_committed_record_fails_instead_of_silently_dropping_tokens() {
     assert!(
         matches!(PushStore::open(&path), Err(error) if error.kind() == io::ErrorKind::InvalidData)
     );
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn notification_preferences_survive_restart() {
+    let path = path();
+    let mut with_prefs = entry("t1", "production", 10);
+    with_prefs.notification_preferences = Some(serde_json::json!({
+        "completed": false,
+        "sessions": { "s1": { "failed": true } },
+    }));
+    let (mut store, _) = PushStore::open(&path).unwrap();
+    store
+        .record("inst-a", "phone", &with_prefs, Vec::new())
+        .unwrap();
+    drop(store);
+    let (store, entries) = PushStore::open(&path).unwrap();
+    let replayed = &entries[&("inst-a".into(), "phone".into())];
+    assert_eq!(replayed.notification_preferences, with_prefs.notification_preferences);
+    assert!(!replayed.allows("completed", "", "s2"), "重启后全局关完成仍生效");
+    assert!(replayed.allows("failed", "", "s1"), "重启后会话级开失败仍生效");
+    drop(store);
     fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 

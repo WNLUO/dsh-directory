@@ -497,6 +497,7 @@ fn push_entry(token: &str, env: &str, updated_at: u64) -> PushEntry {
         platform: "ios".into(),
         env: env.into(),
         updated_at,
+        notification_preferences: None,
     }
 }
 
