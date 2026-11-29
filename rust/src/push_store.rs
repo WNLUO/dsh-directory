@@ -1,3 +1,4 @@
+// 本次改动：偏好字段改为非 Option、缺失按空对象处理，未覆盖事件仍默认放行。
 //! 推送令牌的追加日志：先落盘，再对外说「这台手机已登记」。
 //!
 //! 与设备令牌那份同一个形状（`token_store.rs`）：一行一条记录，重放得到当前表；
@@ -25,9 +26,9 @@ pub struct PushEntry {
     /// 这台手机上报的任务提醒偏好（全局 / 工作区 / 会话三级）。
     ///
     /// 离线时推送由苹果直接显示、App 来不及本地过滤，所以「该不该弹」只能在这一层按每台手机
-    /// 自己的偏好判。`None` = 这台手机还没报过，按默认全开处理（老安装包的兼容口径）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notification_preferences: Option<Value>,
+    /// 自己的偏好判。缺失按空对象处理，未覆盖的事件默认放行。
+    #[serde(default)]
+    pub notification_preferences: Value,
 }
 
 impl PushEntry {
@@ -35,11 +36,9 @@ impl PushEntry {
     ///
     /// 与 App 原生侧 `NotificationPreferences` 同一套继承，字段形状也同一份（`completed` /
     /// `failed` / `pending` 直放根，`workspaces` / `sessions` 是 `{id: {事件: 布尔}}`）。
-    /// 没报过偏好（`None`）一律放行，别让老手机收不到通知。
+    /// 偏好缺失按空对象处理，未覆盖的事件一律放行。
     pub fn allows(&self, kind: &str, workspace_id: &str, session_id: &str) -> bool {
-        let Some(prefs) = self.notification_preferences.as_ref() else {
-            return true;
-        };
+        let prefs = &self.notification_preferences;
         let flag = |scope_value: Option<&Value>| -> Option<bool> {
             scope_value
                 .and_then(|scope| scope.get(kind))

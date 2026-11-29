@@ -1,3 +1,4 @@
+// 本次改动：构造 PushEntry 改用空对象，偏好字段不再是 Option。
 //! 推送令牌日志的重启读取、写入失败、压缩与未完成尾记录。
 
 use super::*;
@@ -14,7 +15,7 @@ fn entry(token: &str, env: &str, updated_at: u64) -> PushEntry {
         platform: "ios".into(),
         env: env.into(),
         updated_at,
-        notification_preferences: None,
+        notification_preferences: serde_json::json!({}),
     }
 }
 
@@ -106,10 +107,10 @@ fn malformed_committed_record_fails_instead_of_silently_dropping_tokens() {
 fn notification_preferences_survive_restart() {
     let path = path();
     let mut with_prefs = entry("t1", "production", 10);
-    with_prefs.notification_preferences = Some(serde_json::json!({
+    with_prefs.notification_preferences = serde_json::json!({
         "completed": false,
         "sessions": { "s1": { "failed": true } },
-    }));
+    });
     let (mut store, _) = PushStore::open(&path).unwrap();
     store
         .record("inst-a", "phone", &with_prefs, Vec::new())

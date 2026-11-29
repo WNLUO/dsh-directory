@@ -1,3 +1,4 @@
+// 本次改动：构造 PushEntry 改用空对象，偏好字段不再是 Option。
 //! 新身份限速、死链期限、阻塞写端回收及持久令牌恢复的行为验证。
 
 use super::*;
@@ -497,7 +498,7 @@ fn push_entry(token: &str, env: &str, updated_at: u64) -> PushEntry {
         platform: "ios".into(),
         env: env.into(),
         updated_at,
-        notification_preferences: None,
+        notification_preferences: serde_json::json!({}),
     }
 }
 

@@ -1,3 +1,4 @@
+// 本次改动：登记入口直接写偏好值，并去掉老插件按 category 猜 pending 的兜底。
 //! 苹果离线推送：总控持一把 APNs 密钥，替所有实例给它们的手机发通知。
 //!
 //! 为什么在这里而不是中转：中转是「一人一台」（还有大量自建），密钥配在那儿等于每台都得配一遍；
@@ -461,7 +462,10 @@ async fn token_handler(
         .trim()
         .to_string();
     let env = normalize_env(body.get("env").and_then(Value::as_str)).to_string();
-    let notification_preferences = body.get("notificationPreferences").cloned();
+    let notification_preferences = body
+        .get("notificationPreferences")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let entry = PushEntry {
         token,
         platform,
@@ -529,11 +533,10 @@ async fn send_handler(
         .unwrap_or("")
         .trim()
         .to_string();
-    // 事件类别（completed / failed / pending）决定每台手机按哪种偏好放行。缺省视为「不认识」，
-    // 按默认全开处理：老插件不带这一格，不能因此把通知全掐掉。
+    // 事件类别（completed / failed / pending）决定每台手机按哪种偏好放行。认不出就是空串，
+    // 按默认全开处理。
     let kind = match body.get("kind").and_then(Value::as_str).map(str::trim) {
         Some(value @ ("completed" | "failed" | "pending")) => value.to_string(),
-        _ if !category.is_empty() => "pending".to_string(),
         _ => String::new(),
     };
 
@@ -769,23 +772,23 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
         assert_eq!(serde_json::to_string(&payload).unwrap(), before);
     }
 
-    /// 每台手机的偏好按会话 → 工作区 → 全局继承；没报过偏好一律放行。
+    /// 每台手机的偏好按会话 → 工作区 → 全局继承；偏好为空对象时未覆盖事件放行。
     #[test]
     fn notification_preferences_resolve_per_scope() {
-        let base = |prefs: Option<Value>| PushEntry {
+        let base = |prefs: Value| PushEntry {
             token: "t".into(),
             platform: "ios".into(),
             env: "production".into(),
             updated_at: 0,
             notification_preferences: prefs,
         };
-        // 没报过：任何事件都放行（老手机兼容口径）。
-        assert!(base(None).allows("completed", "", "s1"));
-        let entry = base(Some(json!({
+        // 偏好字段改为非 Option、缺失按空对象处理，未覆盖事件仍默认放行。
+        assert!(base(json!({})).allows("completed", "", "s1"));
+        let entry = base(json!({
             "completed": false,
             "workspaces": { "w1": { "pending": false } },
             "sessions": { "s1": { "pending": true } },
-        })));
+        }));
         // 全局关完成：没有更细覆盖的会话跟着关。
         assert!(!entry.allows("completed", "", "s2"));
         // 会话级覆盖压过全局。
