@@ -14,6 +14,8 @@ StateDirectory=dsh-directory
 StateDirectoryMode=0700
 Environment=TOKEN_STORE_PATH=/var/lib/dsh-directory/tokens.jsonl
 Environment=PUSH_STORE_PATH=/var/lib/dsh-directory/push-tokens.jsonl
+# 限制内存分配分块数：高核数机器上长连接的高频分配会让 glibc 攒出上百块 64MB 堆且不归还。
+Environment=MALLOC_ARENA_MAX=8
 EnvironmentFile=/opt/dsh-directory/dsh-directory.env
 ExecStart=/opt/dsh-directory/dsh-directory
 Restart=always
