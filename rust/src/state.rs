@@ -1,4 +1,5 @@
 //! 目录状态与注册鉴权：有效令牌重连不占新注册配额，静默死链按单调期限回收。
+//! 容量淘汰把设备踢下线时，让订阅方收到离线而不是停在旧地址。
 //!
 //! 设备记录是不透明密文；重启后等待设备重新上报，不恢复过期的在线地址。
 //! 未授权注册（令牌不符 / 缺令牌）按来源 IP 限流：少量突发后长时间才放行一次，
@@ -175,8 +176,8 @@ pub struct DiagnoseWaiter {
 pub enum RegisterOutcome {
     Ok {
         token: String,
-        /// 为腾位置被淘汰掉的旧连接（调用方负责关掉它们）。
-        evicted: Vec<Tx>,
+        /// 为腾位置被淘汰掉的旧设备：instanceId 与出站通道（调用方负责关连接并广播离线）。
+        evicted: Vec<(String, Tx)>,
     },
     /// 触发全局注册速率上限。
     RateLimited,
@@ -568,8 +569,8 @@ impl Inner {
             }
         }
         let mut evicted = Vec::new();
-        if let Some(entry) = victim.and_then(|id| self.devices.remove(&id)) {
-            evicted.push(entry.control);
+        if let Some((id, entry)) = victim.and_then(|id| self.devices.remove_entry(&id)) {
+            evicted.push((id, entry.control));
         }
         self.devices.insert(
             instance_id.to_string(),
@@ -692,6 +693,12 @@ pub async fn broadcast_update(state: &AppState, instance_id: &str, payload: &str
     g.broadcast_device(instance_id, AppOut::Update {
         instance_id: instance_id.to_string(), payload: payload.to_string(),
     });
+}
+
+/// 容量淘汰把设备踢下线时，给订阅方补一条离线，和正常断线走同一口径。
+pub async fn broadcast_offline(state: &AppState, instance_id: &str) {
+    let g = state.inner.read().await;
+    g.broadcast_device(instance_id, AppOut::Offline { instance_id: instance_id.to_string() });
 }
 
 #[cfg(test)]

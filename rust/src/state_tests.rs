@@ -45,7 +45,10 @@ fn over_capacity_evicts_least_recently_interested() {
         RegisterOutcome::Ok { .. }
     ));
     match inner.register("b", 2, "pb".into(), tx(), None, 200, &l) {
-        RegisterOutcome::Ok { evicted, .. } => assert_eq!(evicted.len(), 1),
+        RegisterOutcome::Ok { evicted, .. } => {
+            assert_eq!(evicted.len(), 1);
+            assert_eq!(evicted[0].0, "a", "淘汰项的 instanceId 要对，离线才广播给对的人");
+        }
         _ => panic!("expected ok"),
     }
     assert!(inner.devices.contains_key("b"));

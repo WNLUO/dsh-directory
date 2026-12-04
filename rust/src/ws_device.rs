@@ -1,4 +1,5 @@
 //! 设备侧长连接：注册令牌持久成功后才回执并发布在线地址。 入站静默超时回收且不等待阻塞写端。
+//! 被容量淘汰的设备由这里补广播离线，订阅方不会停在旧地址。
 //!
 //! 未授权注册按来源 IP 限流：额度耗尽后，同一 IP 的握手在升级前就被 429，不进注册流程。
 //!
@@ -19,7 +20,7 @@ use serde::Deserialize;
 
 use crate::model::{DeviceIn, DeviceOut, MAX_PAYLOAD_BYTES};
 use crate::state::{
-    broadcast_update, client_ip, ip_acquire, ip_has_room, ip_release, now_secs,
+    broadcast_offline, broadcast_update, client_ip, ip_acquire, ip_has_room, ip_release, now_secs,
     record_reg_fail, reg_fail_throttled, AppState, RegisterOutcome, Tx, receive_ws, stop_writer,
     WS_IDLE_TIMEOUT, WS_PING_INTERVAL,
 };
@@ -124,8 +125,9 @@ async fn handle(
                 };
                 match outcome {
                     RegisterOutcome::Ok { token, evicted } => {
-                        for control in evicted {
+                        for (evicted_id, control) in evicted {
                             let _ = control.send(Message::Close(None));
+                            broadcast_offline(&state, &evicted_id).await;
                         }
                         send_json(
                             &tx,
