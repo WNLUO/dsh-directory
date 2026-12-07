@@ -115,6 +115,9 @@ pub struct SendError {
     invalid_token: bool,
     /// 410：令牌已经注销，换环境也没用。
     unregistered: bool,
+    /// 一次抖动（限流 / 苹果那边 5xx / 网络超时）：过一会儿重发一次可能就好了。
+    /// 凭据类错误（403 那几种）不算 —— 重发多少次都是同样的拒绝。
+    retryable: bool,
 }
 
 impl std::fmt::Display for SendError {
@@ -134,6 +137,8 @@ fn rejected(status: u16, body: &str) -> SendError {
         message: format!("apns rejected ({status}): {body}"),
         invalid_token,
         unregistered,
+        // 429 与苹果侧的 5xx 都是「等一会儿再来」，下一拍可能就成。
+        retryable: status == 429 || status >= 500,
     }
 }
 
@@ -173,6 +178,8 @@ impl ApnsClient {
                 message: format!("apns request failed: {error}"),
                 invalid_token: false,
                 unregistered: false,
+                // 连不上 / 超时是最典型的抖动。
+                retryable: true,
             })?;
         let status = response.status();
         if status.is_success() {
@@ -254,6 +261,10 @@ fn build_payload(
     let mut aps = json!({
         "alert": { "title": title, "body": body },
         "sound": "default",
+        // 展示前要先过 App 的通知服务扩展（它读响铃账本：本地轮询已经把这一轮响过了就
+        // 把这次的声音去掉）。系统只在带这一格时才唤起扩展 —— 缺了它，扩展永远不会被调用，
+        // 「本地响完推送又响一声」就拦不住。
+        "mutable-content": 1,
     });
     if !category.is_empty() {
         aps["category"] = json!(category);
@@ -580,6 +591,29 @@ async fn send_handler(
     )
 }
 
+/// 抖动重发前等多久：苹果侧的限流窗口是秒级，等一拍就够。
+const SEND_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// 发一条，抖动类失败再试一次。
+///
+/// 这条链路上的重试只有这一层：宿主拿到的是总控回的那声 200，它那边的去重账已经记上了，
+/// 不会再发第二次（见 `dsh-mobile-plugin/lib/mobile/push-notify.js`）。少这一次重试，
+/// 一次限流 / 5xx / 超时就让「等你处理」那条永久消失。
+async fn send_with_retry(
+    client: &ApnsClient,
+    token: &str,
+    env: &str,
+    payload: &Value,
+) -> Result<(), SendError> {
+    match client.send(token, env, payload).await {
+        Err(error) if error.retryable => {
+            tokio::time::sleep(SEND_RETRY_DELAY).await;
+            client.send(token, env, payload).await
+        }
+        other => other,
+    }
+}
+
 /// 逐台发。同一份载荷，只有令牌和环境不同。
 async fn dispatch(
     state: &AppState,
@@ -591,14 +625,14 @@ async fn dispatch(
         return;
     };
     for (device_id, entry) in targets {
-        match client.send(&entry.token, &entry.env, &payload).await {
-            Ok(()) => {}
-            Err(error) => {
-                // 环境猜错（开发版令牌打到生产入口）就换另一头再试一次，成功就改记。
-                // 410 是令牌注销了，换环境也一样，直接摘。
-                if error.invalid_token && !error.unregistered {
-                    let other = other_env(&entry.env);
-                    if client.send(&entry.token, other, &payload).await.is_ok() {
+        let outcome = match send_with_retry(&client, &entry.token, &entry.env, &payload).await {
+            Ok(()) => Ok(()),
+            // 环境猜错（开发版令牌打到生产入口）就换另一头再试一次，成功就改记。
+            // 410 是令牌注销了，换环境也一样，直接摘。
+            Err(error) if error.invalid_token && !error.unregistered => {
+                let other = other_env(&entry.env);
+                match send_with_retry(&client, &entry.token, other, &payload).await {
+                    Ok(()) => {
                         let mut inner = state.inner.write().await;
                         if let Err(store_error) = inner.set_push_env(
                             instance_id,
@@ -611,15 +645,20 @@ async fn dispatch(
                         }
                         continue;
                     }
+                    // 换环境这一发才是「这枚令牌还有没有用」的最终答案。
+                    // 把第一次的结果当结论的话，换环境只是因为超时失败，也会把一枚
+                    // 有效令牌摘掉 —— 摘错了要等用户下次冷启动重报才补回来。
+                    Err(second) => Err(second),
                 }
-                if error.invalid_token {
-                    let mut inner = state.inner.write().await;
-                    inner.delete_push_token_if_matches(instance_id, &device_id, &entry.token);
-                }
-                eprintln!(
-                    "push: send failed instance={instance_id} device={device_id}: {error}"
-                );
             }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = outcome {
+            if error.invalid_token {
+                let mut inner = state.inner.write().await;
+                inner.delete_push_token_if_matches(instance_id, &device_id, &entry.token);
+            }
+            eprintln!("push: send failed instance={instance_id} device={device_id}: {error}");
         }
     }
 }
@@ -731,6 +770,36 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
         assert_eq!(payload["aps"]["alert"]["title"], "完成");
         assert_eq!(payload["sessionId"], "sess-9");
         assert_eq!(payload["instanceId"], "inst-1");
+    }
+
+    /// 每条都要带 `mutable-content`：没有它，App 的通知服务扩展不会被唤起，
+    /// 「本地轮询先响、这条推送后到」就拦不住，用户听两声。
+    #[test]
+    fn every_payload_asks_for_the_notification_service_extension() {
+        for payload in [
+            build_payload("i", "完成", "done", "s", "", None),
+            build_payload("i", "请审批", "工具调用", "s", "dsh.approval", Some(&json!({ "kind": "approval" }))),
+        ] {
+            assert_eq!(payload["aps"]["mutable-content"], 1);
+            // 客户端只认数字 1（写 true 苹果按非法载荷拒收）。
+            assert!(payload["aps"]["mutable-content"].is_number());
+        }
+    }
+
+    /// 抖动（限流 / 5xx / 网络）才值得重发；令牌与凭据类错误重发多少次都是一样的拒绝。
+    #[test]
+    fn only_transient_failures_are_retried() {
+        for (status, reason) in [(429, "TooManyRequests"), (500, "InternalServerError"), (503, "ServiceUnavailable")] {
+            assert!(rejected(status, &json!({ "reason": reason }).to_string()).retryable, "{status}");
+        }
+        for (status, reason) in [
+            (400, "BadDeviceToken"),
+            (403, "ExpiredProviderToken"),
+            (403, "InvalidProviderToken"),
+            (410, "Unregistered"),
+        ] {
+            assert!(!rejected(status, &json!({ "reason": reason }).to_string()).retryable, "{status} {reason}");
+        }
     }
 
     /// 载荷超预算时依次丢 dshInteraction、aps.category，最终仍在 APNs 上限内。
