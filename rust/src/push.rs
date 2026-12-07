@@ -1,4 +1,6 @@
+// 本次改动：APP 登记口认读令牌，宿主的撤销与发送口认写令牌。
 // 本次改动：登记入口直接写偏好值，并去掉老插件按 category 猜 pending 的兜底。
+// 本次改动：登记令牌桶前置、落盘移出写锁，新增按设备撤销，APNs 失败按类别记日志。
 //! 苹果离线推送：总控持一把 APNs 密钥，替所有实例给它们的手机发通知。
 //!
 //! 为什么在这里而不是中转：中转是「一人一台」（还有大量自建），密钥配在那儿等于每台都得配一遍；
@@ -19,8 +21,9 @@
 //! 总控在这里能看到通知文字（会话名、审批摘要、提问原文）——苹果那边必须收到明文，谁发推送
 //! 谁就得看见内容。地址那部分仍然是密文，总控照样解不开。
 
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::{DefaultBodyLimit, State},
@@ -35,7 +38,7 @@ use p256::pkcs8;
 use serde_json::{json, Value};
 
 use crate::push_store::PushEntry;
-use crate::state::{now_secs, AppState};
+use crate::state::{now_secs, persist_push_token, AppState};
 
 /// 推送两个入口的正文上限：一条通知就是标题 + 正文 + 一小段交互数据。
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -44,6 +47,54 @@ const MAX_BODY_BYTES: usize = 16 * 1024;
 /// 不能让人拿着自己那枚令牌无上限地刷。
 pub(crate) const PUSH_PER_SEC: f64 = 1.0;
 pub(crate) const PUSH_BURST: f64 = 20.0;
+
+/// 登记接口的每实例令牌桶：突发 20 条，之后每秒补 2 条。放在取全局写锁之前。
+const TOKEN_REG_PER_SEC: f64 = 2.0;
+const TOKEN_REG_BURST: f64 = 20.0;
+/// 多久没上报的桶可以回收，防止被轮换的 instanceId 撑大内存。
+const TOKEN_BUCKET_IDLE: Duration = Duration::from_secs(600);
+/// 设备号截到这个字节数：够放真实设备 id，又不让超长串占内存与磁盘。
+const MAX_DEVICE_ID_BYTES: usize = 128;
+
+struct TokenBucket {
+    tokens: f64,
+    last: Instant,
+}
+
+/// 取锁之前先过这一关：每个实例自己的令牌桶，扣不到就直接 429。
+fn token_register_allowed(instance_id: &str) -> bool {
+    static BUCKETS: OnceLock<Mutex<HashMap<String, TokenBucket>>> = OnceLock::new();
+    let mut buckets = BUCKETS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let now = Instant::now();
+    buckets.retain(|_, bucket| now.duration_since(bucket.last) < TOKEN_BUCKET_IDLE);
+    let bucket = buckets
+        .entry(instance_id.to_string())
+        .or_insert(TokenBucket { tokens: TOKEN_REG_BURST, last: now });
+    let dt = now.duration_since(bucket.last).as_secs_f64().max(0.0);
+    bucket.tokens = (bucket.tokens + dt * TOKEN_REG_PER_SEC).min(TOKEN_REG_BURST);
+    bucket.last = now;
+    if bucket.tokens >= 1.0 {
+        bucket.tokens -= 1.0;
+        true
+    } else {
+        false
+    }
+}
+
+/// 按 UTF-8 字符边界截断设备号，别切出半个字。
+fn truncate_device_id(value: &str) -> &str {
+    if value.len() <= MAX_DEVICE_ID_BYTES {
+        return value;
+    }
+    let mut end = MAX_DEVICE_ID_BYTES;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
 
 /// APNs 生产 / 沙盒入口。令牌跟环境绑定，打错端点会回 `BadDeviceToken`。
 const APNS_PRODUCTION: &str = "https://api.push.apple.com";
@@ -174,12 +225,22 @@ impl ApnsClient {
             .json(payload)
             .send()
             .await
-            .map_err(|error| SendError {
-                message: format!("apns request failed: {error}"),
-                invalid_token: false,
-                unregistered: false,
-                // 连不上 / 超时是最典型的抖动。
-                retryable: true,
+            .map_err(|error| {
+                // reqwest 的错误串带完整 URL（含设备令牌），不能整条进日志。
+                let kind = if error.is_timeout() {
+                    "timeout"
+                } else if error.is_connect() {
+                    "connect"
+                } else {
+                    "request"
+                };
+                SendError {
+                    message: format!("apns request failed: {kind}"),
+                    invalid_token: false,
+                    unregistered: false,
+                    // 连不上 / 超时是最典型的抖动。
+                    retryable: true,
+                }
             })?;
         let status = response.status();
         if status.is_success() {
@@ -385,6 +446,7 @@ fn signing_key_from_der(der: &[u8]) -> Result<SigningKey, String> {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/push/token", post(token_handler))
+        .route("/push/token/delete", post(token_delete_handler))
         .route("/push/send", post(send_handler))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
@@ -393,7 +455,8 @@ fn reply(status: StatusCode, body: Value) -> Response {
     (status, Json(body)).into_response()
 }
 
-fn bearer(headers: &HeaderMap) -> String {
+/// APP 的 WebSocket 握手也优先从这里取令牌；查询串只留作老客户端兼容。
+pub(crate) fn bearer(headers: &HeaderMap) -> String {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -412,9 +475,10 @@ fn instance_of(headers: &HeaderMap) -> String {
         .to_string()
 }
 
-/// 两个入口共用一把锁：就是设备连总控时用的那枚实例令牌（APP 从配对拿到，插件落在本地）。
-/// 总控本来就不校验「你是不是那台设备」，只校验你拿得出那台设备的令牌——与查询地址同一条口径。
-async fn authorized(state: &AppState, headers: &HeaderMap) -> Result<String, Response> {
+/// 三个入口共用一把锁，但按用途分开：APP 登记推送令牌是读口，
+/// 宿主请求发通知与撤销某台手机是写口。老记录的那一枚两用令牌两种口都认。
+/// 总控本来就不校验「你是不是那台设备」，只校验你拿得出那台设备对应口子的令牌。
+async fn authorized(state: &AppState, headers: &HeaderMap, write: bool) -> Result<String, Response> {
     let instance_id = instance_of(headers);
     let token = bearer(headers);
     if instance_id.is_empty() || token.is_empty() {
@@ -423,11 +487,14 @@ async fn authorized(state: &AppState, headers: &HeaderMap) -> Result<String, Res
             json!({ "ok": false, "error": "instance token required" }),
         ));
     }
-    let ok = state
-        .inner
-        .read()
-        .await
-        .verify_instance_token(&instance_id, &token);
+    let ok = {
+        let g = state.inner.read().await;
+        if write {
+            g.verify_write_token(&instance_id, &token)
+        } else {
+            g.verify_read_token(&instance_id, &token)
+        }
+    };
     if !ok {
         return Err(reply(
             StatusCode::FORBIDDEN,
@@ -444,16 +511,23 @@ async fn token_handler(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let instance_id = match authorized(&state, &headers).await {
+    let instance_id = match authorized(&state, &headers, false).await {
         Ok(value) => value,
         Err(response) => return response,
     };
+    // 令牌桶在取写锁之前：刷登记的流量根本排不到全局锁上。
+    if !token_register_allowed(&instance_id) {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "ok": false, "error": "too many token registrations" }),
+        );
+    }
     let device_id = body
         .get("deviceId")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .trim()
-        .to_string();
+        .trim();
+    let device_id = truncate_device_id(device_id).to_string();
     let token = body
         .get("token")
         .and_then(Value::as_str)
@@ -484,9 +558,68 @@ async fn token_handler(
         updated_at: now_secs(),
         notification_preferences,
     };
-    let mut inner = state.inner.write().await;
-    if let Err(error) = inner.upsert_push_token(&instance_id, &device_id, entry, &state.limits) {
+    let prepared = {
+        let mut inner = state.inner.write().await;
+        match inner.prepare_push_token(&instance_id, &device_id, entry, &state.limits) {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => {
+                return reply(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({ "ok": false, "error": "too many devices on this instance" }),
+                );
+            }
+            Err(error) => {
+                eprintln!("push store: encode failed: {error}");
+                return reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "ok": false, "error": "store unavailable" }),
+                );
+            }
+        }
+    };
+    // fsync 在写锁外：慢盘只挡住这台实例的推送日志，不挡地址目录的全局写锁。
+    if let Err(error) = persist_push_token(&prepared) {
         eprintln!("push store: write failed: {error}");
+        let mut inner = state.inner.write().await;
+        inner.finish_push_token(prepared, false);
+        return reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "ok": false, "error": "store unavailable" }),
+        );
+    }
+    {
+        let mut inner = state.inner.write().await;
+        inner.finish_push_token(prepared, true);
+    }
+    reply(StatusCode::OK, json!({ "ok": true }))
+}
+
+/// `POST /push/token/delete`：宿主解绑 / 设备吊销时，作废这台实例上某台手机的登记。
+/// 正文 `{deviceId}`。幂等：没登记过也算成功，重复撤销不报错。
+async fn token_delete_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let instance_id = match authorized(&state, &headers, true).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let device_id = body
+        .get("deviceId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let device_id = truncate_device_id(device_id).to_string();
+    if device_id.is_empty() {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "deviceId is required" }),
+        );
+    }
+    let mut inner = state.inner.write().await;
+    if let Err(error) = inner.delete_push_device(&instance_id, &device_id) {
+        eprintln!("push store: removal write failed: {error}");
         return reply(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "ok": false, "error": "store unavailable" }),
@@ -505,7 +638,7 @@ async fn send_handler(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    let instance_id = match authorized(&state, &headers).await {
+    let instance_id = match authorized(&state, &headers, true).await {
         Ok(value) => value,
         Err(response) => return response,
     };
@@ -525,8 +658,8 @@ async fn send_handler(
         .get("deviceId")
         .and_then(Value::as_str)
         .unwrap_or("")
-        .trim()
-        .to_string();
+        .trim();
+    let device_id = truncate_device_id(device_id).to_string();
     let session_id = body
         .get("sessionId")
         .and_then(Value::as_str)

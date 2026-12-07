@@ -1,3 +1,4 @@
+// 本次改动：令牌记录带读令牌与过期时间，并支持落盘作废。
 //! 设备令牌的追加日志：先持久化注册结果，再允许发布在线地址。
 
 use std::{
@@ -11,14 +12,40 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct TokenEntry {
+    /// 写令牌。老记录里它是唯一的一枚，读写两用；新记录里只给设备写与推发送口。
     pub token: String,
+    /// 读令牌。老记录没有这一格，服务端按老形状继续让 `token` 两用。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_token: Option<String>,
     pub last_seen: u64,
+    /// 过期时间（秒）。老记录没有这一格 = 不过期；新签发的带过期。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+}
+
+impl TokenEntry {
+    /// 写口鉴权：认写令牌。老记录的那一枚也在这里。
+    pub fn matches_write(&self, token: &str) -> bool {
+        self.token == token
+    }
+
+    /// 读口鉴权：新记录只认读令牌；老记录退回唯一那枚，两用不踢下线。
+    pub fn matches_read(&self, token: &str) -> bool {
+        self.read_token.as_deref().unwrap_or(&self.token) == token
+    }
+
+    /// 老记录（没有过期时间）永远不算过期。
+    pub fn expired(&self, now: u64) -> bool {
+        self.expires_at.map(|deadline| now >= deadline).unwrap_or(false)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
 struct Record {
     instance_id: String,
-    entry: TokenEntry,
+    /// `None` = 作废记录（解绑），重启后这枚令牌不再回来。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entry: Option<TokenEntry>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     removed: Vec<String>,
 }
@@ -67,7 +94,16 @@ impl TokenStore {
             for id in record.removed {
                 tokens.remove(&id);
             }
-            tokens.insert(record.instance_id, record.entry);
+            let key = record.instance_id;
+            match record.entry {
+                Some(entry) => {
+                    tokens.insert(key, entry);
+                }
+                // 作废记录：解绑后重启也不能把旧令牌带回来。
+                None => {
+                    tokens.remove(&key);
+                }
+            }
             complete_bytes += line.len() as u64;
             records += 1;
         }
@@ -95,8 +131,33 @@ impl TokenStore {
         }
         let mut bytes = serde_json::to_vec(&Record {
             instance_id: instance_id.to_string(),
-            entry: entry.clone(),
+            entry: Some(entry.clone()),
             removed,
+        })?;
+        bytes.push(b'\n');
+        if let Err(error) = self
+            .file
+            .write_all(&bytes)
+            .and_then(|_| self.file.sync_data())
+        {
+            self.failed = true;
+            return Err(error);
+        }
+        self.records += 1;
+        Ok(())
+    }
+
+    /// 解绑时作废令牌：删除也要过日志，否则重启后这枚令牌又回来了。
+    pub fn record_removal(&mut self, instance_id: &str) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other(
+                "token store requires restart after a write failure",
+            ));
+        }
+        let mut bytes = serde_json::to_vec(&Record {
+            instance_id: instance_id.to_string(),
+            entry: None,
+            removed: Vec::new(),
         })?;
         bytes.push(b'\n');
         if let Err(error) = self
@@ -123,7 +184,7 @@ impl TokenStore {
                 &mut next,
                 &Record {
                     instance_id: instance_id.clone(),
-                    entry: entry.clone(),
+                    entry: Some(entry.clone()),
                     removed: Vec::new(),
                 },
             )?;

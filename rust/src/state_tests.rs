@@ -1,3 +1,4 @@
+// 本次改动：出站通道构造改有界，实例号改用合法十六进制。
 // 本次改动：构造 PushEntry 改用空对象，偏好字段不再是 Option。
 //! 新身份限速、死链期限、阻塞写端回收及持久令牌恢复的行为验证。
 
@@ -17,7 +18,7 @@ fn limits(max_devices: usize, reg_per_sec: f64, reg_burst: f64, max_tokens: usiz
 }
 
 fn tx() -> Tx {
-    let (tx, rx) = mpsc::unbounded_channel::<Message>();
+    let (tx, rx) = mpsc::channel::<Message>(WS_TX_CAPACITY);
     std::mem::forget(rx);
     tx
 }
@@ -27,11 +28,11 @@ fn rate_limit_rejects_after_burst() {
     let l = limits(100, 0.0, 1.0, 1000);
     let mut inner = Inner::new(1.0);
     assert!(matches!(
-        inner.register("a", 1, "pa".into(), tx(), None, 1000, &l),
+        inner.register("aaaaaaaa", 1, "pa".into(), tx(), None, 1000, &l),
         RegisterOutcome::Ok { .. }
     ));
     assert!(matches!(
-        inner.register("b", 2, "pb".into(), tx(), None, 1000, &l),
+        inner.register("bbbbbbbb", 2, "pb".into(), tx(), None, 1000, &l),
         RegisterOutcome::RateLimited
     ));
 }
@@ -41,18 +42,18 @@ fn over_capacity_evicts_least_recently_interested() {
     let l = limits(1, 1000.0, 1000.0, 1000);
     let mut inner = Inner::new(1000.0);
     assert!(matches!(
-        inner.register("a", 1, "pa".into(), tx(), None, 100, &l),
+        inner.register("aaaaaaaa", 1, "pa".into(), tx(), None, 100, &l),
         RegisterOutcome::Ok { .. }
     ));
-    match inner.register("b", 2, "pb".into(), tx(), None, 200, &l) {
+    match inner.register("bbbbbbbb", 2, "pb".into(), tx(), None, 200, &l) {
         RegisterOutcome::Ok { evicted, .. } => {
             assert_eq!(evicted.len(), 1);
-            assert_eq!(evicted[0].0, "a", "淘汰项的 instanceId 要对，离线才广播给对的人");
+            assert_eq!(evicted[0].0, "aaaaaaaa", "淘汰项的 instanceId 要对，离线才广播给对的人");
         }
         _ => panic!("expected ok"),
     }
-    assert!(inner.devices.contains_key("b"));
-    assert!(!inner.devices.contains_key("a"));
+    assert!(inner.devices.contains_key("bbbbbbbb"));
+    assert!(!inner.devices.contains_key("aaaaaaaa"));
 }
 
 #[test]
@@ -60,16 +61,16 @@ fn full_when_everything_is_watched() {
     let l = limits(1, 1000.0, 1000.0, 1000);
     let mut inner = Inner::new(1000.0);
     assert!(matches!(
-        inner.register("a", 1, "pa".into(), tx(), None, 100, &l),
+        inner.register("aaaaaaaa", 1, "pa".into(), tx(), None, 100, &l),
         RegisterOutcome::Ok { .. }
     ));
     inner
         .watchers
-        .entry("a".into())
+        .entry("aaaaaaaa".into())
         .or_default()
         .insert(1, tx());
     assert!(matches!(
-        inner.register("b", 2, "pb".into(), tx(), None, 200, &l),
+        inner.register("bbbbbbbb", 2, "pb".into(), tx(), None, 200, &l),
         RegisterOutcome::Full
     ));
 }
@@ -78,17 +79,17 @@ fn full_when_everything_is_watched() {
 fn re_register_requires_matching_token() {
     let l = limits(100, 1000.0, 1000.0, 1000);
     let mut inner = Inner::new(1000.0);
-    let first = registered_token(inner.register("a", 1, "pa".into(), tx(), None, 100, &l));
+    let first = registered_token(inner.register("aaaaaaaa", 1, "pa".into(), tx(), None, 100, &l));
     assert!(matches!(
-        inner.register("a", 2, "pa".into(), tx(), None, 200, &l),
+        inner.register("aaaaaaaa", 2, "pa".into(), tx(), None, 200, &l),
         RegisterOutcome::Unauthorized
     ));
     assert!(matches!(
-        inner.register("a", 2, "pa".into(), tx(), Some("wrong"), 200, &l),
+        inner.register("aaaaaaaa", 2, "pa".into(), tx(), Some("wrong"), 200, &l),
         RegisterOutcome::Unauthorized
     ));
     assert_eq!(
-        registered_token(inner.register("a", 2, "pa".into(), tx(), Some(&first), 200, &l)),
+        registered_token(inner.register("aaaaaaaa", 2, "pa".into(), tx(), Some(&first), 200, &l)),
         first
     );
 }
@@ -97,15 +98,15 @@ fn re_register_requires_matching_token() {
 fn token_map_is_capped() {
     let l = limits(100, 1000.0, 1000.0, 2);
     let mut inner = Inner::new(1000.0);
-    for (i, id) in ["a", "b", "c"].iter().enumerate() {
+    for (i, id) in ["aaaaaaaa", "bbbbbbbb", "cccccccc"].iter().enumerate() {
         assert!(matches!(
             inner.register(id, i as u64 + 1, "p".into(), tx(), None, 100 + i as u64, &l),
             RegisterOutcome::Ok { .. }
         ));
     }
     assert!(inner.tokens.len() <= 2, "tokens={}", inner.tokens.len());
-    assert!(!inner.tokens.contains_key("a"));
-    assert!(inner.tokens.contains_key("c"));
+    assert!(!inner.tokens.contains_key("aaaaaaaa"));
+    assert!(inner.tokens.contains_key("cccccccc"));
 }
 
 fn registered_token(outcome: RegisterOutcome) -> String {
@@ -129,35 +130,35 @@ async fn persistent_tokens_survive_restart_without_online_records() {
     let first = {
         let mut inner = state.inner.write().await;
         let token =
-            registered_token(inner.register("a", 1, "old-address".into(), tx(), None, 100, &l));
+            registered_token(inner.register("aaaaaaaa", 1, "old-address".into(), tx(), None, 100, &l));
         inner
             .watchers
-            .entry("a".into())
+            .entry("aaaaaaaa".into())
             .or_default()
             .insert(1, tx());
         token
     };
     drop(state);
     let state = AppState::open(l.clone(), &path, None).unwrap();
-    assert_eq!(snapshot(&state, "a").await, (false, None));
+    assert_eq!(snapshot(&state, "aaaaaaaa").await, (false, None));
     {
         let mut inner = state.inner.write().await;
         assert!(inner.watchers.is_empty());
         assert_eq!(
-            inner.tokens["a"].token, first,
+            inner.tokens["aaaaaaaa"].token, first,
             "APP原令牌仍可通过同一张鉴权表"
         );
         assert!(matches!(
-            inner.register("a", 2, "bad".into(), tx(), None, 200, &l),
+            inner.register("aaaaaaaa", 2, "bad".into(), tx(), None, 200, &l),
             RegisterOutcome::Unauthorized
         ));
         assert!(matches!(
-            inner.register("a", 2, "bad".into(), tx(), Some("forged"), 200, &l),
+            inner.register("aaaaaaaa", 2, "bad".into(), tx(), Some("forged"), 200, &l),
             RegisterOutcome::Unauthorized
         ));
         assert_eq!(
             registered_token(inner.register(
-                "a",
+                "aaaaaaaa",
                 2,
                 "new-address".into(),
                 tx(),
@@ -169,7 +170,7 @@ async fn persistent_tokens_survive_restart_without_online_records() {
         );
     }
     assert_eq!(
-        snapshot(&state, "a").await,
+        snapshot(&state, "aaaaaaaa").await,
         (true, Some("new-address".into()))
     );
     drop(state);
@@ -182,7 +183,7 @@ async fn unknown_client_token_is_not_adopted_or_persisted() {
     let l = limits(100, 1000.0, 1000.0, 1000);
     let state = AppState::open(l.clone(), &path, None).unwrap();
     let first = registered_token(state.inner.write().await.register(
-        "new",
+        "bbbbbbbb",
         1,
         "p".into(),
         tx(),
@@ -194,7 +195,7 @@ async fn unknown_client_token_is_not_adopted_or_persisted() {
     drop(state);
     let state = AppState::open(l.clone(), &path, None).unwrap();
     let inner = state.inner.read().await;
-    assert_eq!(inner.tokens["new"].token, first);
+    assert_eq!(inner.tokens["bbbbbbbb"].token, first);
     drop(inner);
     drop(state);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -207,17 +208,17 @@ async fn token_eviction_and_recent_registration_persist_across_restarts() {
     let state = AppState::open(l.clone(), &path, None).unwrap();
     {
         let mut inner = state.inner.write().await;
-        let a = registered_token(inner.register("a", 1, "p".into(), tx(), None, 100, &l));
-        registered_token(inner.register("b", 2, "p".into(), tx(), None, 200, &l));
-        registered_token(inner.register("a", 3, "p".into(), tx(), Some(&a), 300, &l));
-        registered_token(inner.register("c", 4, "p".into(), tx(), None, 400, &l));
+        let a = registered_token(inner.register("aaaaaaaa", 1, "p".into(), tx(), None, 100, &l));
+        registered_token(inner.register("bbbbbbbb", 2, "p".into(), tx(), None, 200, &l));
+        registered_token(inner.register("aaaaaaaa", 3, "p".into(), tx(), Some(&a), 300, &l));
+        registered_token(inner.register("cccccccc", 4, "p".into(), tx(), None, 400, &l));
     }
     drop(state);
     let state = AppState::open(l, &path, None).unwrap();
     let inner = state.inner.read().await;
-    assert!(inner.tokens.contains_key("a"));
-    assert!(!inner.tokens.contains_key("b"));
-    assert!(inner.tokens.contains_key("c"));
+    assert!(inner.tokens.contains_key("aaaaaaaa"));
+    assert!(!inner.tokens.contains_key("bbbbbbbb"));
+    assert!(inner.tokens.contains_key("cccccccc"));
     drop(inner);
     drop(state);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -229,7 +230,7 @@ async fn failed_persistence_does_not_publish_or_evict_devices() {
     let l = limits(1, 1000.0, 1000.0, 1000);
     let state = AppState::open(l.clone(), &path, None).unwrap();
     let original = registered_token(state.inner.write().await.register(
-        "a",
+        "aaaaaaaa",
         1,
         "p".into(),
         tx(),
@@ -243,19 +244,19 @@ async fn failed_persistence_does_not_publish_or_evict_devices() {
         let mut inner = state.inner.write().await;
         inner.token_store = Some(store);
         assert!(matches!(
-            inner.register("b", 2, "p".into(), tx(), None, 200, &l),
+            inner.register("bbbbbbbb", 2, "p".into(), tx(), None, 200, &l),
             RegisterOutcome::StorageUnavailable
         ));
-        assert_eq!(inner.tokens["a"].token, original);
-        assert!(!inner.tokens.contains_key("b"));
-        assert!(inner.devices.contains_key("a"));
-        assert!(!inner.devices.contains_key("b"));
+        assert_eq!(inner.tokens["aaaaaaaa"].token, original);
+        assert!(!inner.tokens.contains_key("bbbbbbbb"));
+        assert!(inner.devices.contains_key("aaaaaaaa"));
+        assert!(!inner.devices.contains_key("bbbbbbbb"));
     }
     drop(state);
     let state = AppState::open(l, &path, None).unwrap();
     let inner = state.inner.read().await;
     assert_eq!(inner.tokens.len(), 1);
-    assert_eq!(inner.tokens["a"].token, original);
+    assert_eq!(inner.tokens["aaaaaaaa"].token, original);
     drop(inner);
     drop(state);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -266,17 +267,17 @@ async fn failed_persistence_does_not_publish_or_evict_devices() {
 fn authenticated_reconnect_does_not_consume_new_registration_budget() {
     let l = limits(100, 0.0, 1.0, 1000);
     let mut inner = Inner::new(1.0);
-    let token = registered_token(inner.register("a", 1, "old".into(), tx(), None, 1000, &l));
-    assert!(matches!(inner.register("a", 2, "bad".into(), tx(), Some("wrong"), 1001, &l), RegisterOutcome::Unauthorized));
-    assert_eq!(registered_token(inner.register("a", 3, "new".into(), tx(), Some(&token), 1002, &l)), token);
-    assert_eq!(inner.devices["a"].conn_id, 3);
-    assert_eq!(inner.devices["a"].payload, "new");
-    assert!(matches!(inner.register("b", 4, "other".into(), tx(), None, 1003, &l), RegisterOutcome::RateLimited));
+    let token = registered_token(inner.register("aaaaaaaa", 1, "old".into(), tx(), None, 1000, &l));
+    assert!(matches!(inner.register("aaaaaaaa", 2, "bad".into(), tx(), Some("wrong"), 1001, &l), RegisterOutcome::Unauthorized));
+    assert_eq!(registered_token(inner.register("aaaaaaaa", 3, "new".into(), tx(), Some(&token), 1002, &l)), token);
+    assert_eq!(inner.devices["aaaaaaaa"].conn_id, 3);
+    assert_eq!(inner.devices["aaaaaaaa"].payload, "new");
+    assert!(matches!(inner.register("bbbbbbbb", 4, "other".into(), tx(), None, 1003, &l), RegisterOutcome::RateLimited));
 }
 
 #[tokio::test]
 async fn unanswered_pings_expire_even_when_the_writer_queue_accepts_them() {
-    let (sender, mut replies) = mpsc::unbounded_channel();
+    let (sender, mut replies) = mpsc::channel(WS_TX_CAPACITY);
     let mut stream = futures_util::stream::pending::<Result<Message, ()>>();
     let mut last_received = tokio::time::Instant::now();
     let result = tokio::time::timeout(Duration::from_secs(1), receive_ws(
@@ -288,7 +289,7 @@ async fn unanswered_pings_expire_even_when_the_writer_queue_accepts_them() {
 
 #[tokio::test]
 async fn incoming_pong_refreshes_the_monotonic_deadline() {
-    let (sender, _replies) = mpsc::unbounded_channel();
+    let (sender, _replies) = mpsc::channel(WS_TX_CAPACITY);
     let mut stream = futures_util::stream::iter([Ok::<_, ()>(Message::Pong(Vec::new().into()))]);
     let mut last_received = tokio::time::Instant::now() - Duration::from_secs(1);
     let before = tokio::time::Instant::now();
@@ -315,12 +316,12 @@ async fn stopping_a_blocked_writer_drops_its_socket_task() {
 fn old_connection_cleanup_preserves_the_replacement_address() {
     let l = limits(100, 0.0, 1.0, 1000);
     let mut inner = Inner::new(1.0);
-    let token = registered_token(inner.register("a", 1, "old".into(), tx(), None, 1000, &l));
-    registered_token(inner.register("a", 2, "new".into(), tx(), Some(&token), 1001, &l));
-    assert_eq!(inner.disconnect_device("a", 1, true), (false, true));
-    assert_eq!(inner.devices["a"].payload, "new");
-    assert_eq!(inner.disconnect_device("a", 2, true), (true, false));
-    assert!(!inner.devices.contains_key("a"));
+    let token = registered_token(inner.register("aaaaaaaa", 1, "old".into(), tx(), None, 1000, &l));
+    registered_token(inner.register("aaaaaaaa", 2, "new".into(), tx(), Some(&token), 1001, &l));
+    assert_eq!(inner.disconnect_device("aaaaaaaa", 1, true), (false, true));
+    assert_eq!(inner.devices["aaaaaaaa"].payload, "new");
+    assert_eq!(inner.disconnect_device("aaaaaaaa", 2, true), (true, false));
+    assert!(!inner.devices.contains_key("aaaaaaaa"));
 }
 
 
@@ -328,21 +329,21 @@ fn old_connection_cleanup_preserves_the_replacement_address() {
 async fn offline_is_queued_before_replacement_update_while_old_writer_stalls() {
     let l = limits(100, 0.0, 1.0, 1000);
     let mut inner = Inner::new(1.0);
-    let token = registered_token(inner.register("a", 1, "old".into(), tx(), None, 1000, &l));
-    let (watcher, mut events) = mpsc::unbounded_channel();
-    inner.watchers.entry("a".into()).or_default().insert(1, watcher);
+    let token = registered_token(inner.register("aaaaaaaa", 1, "old".into(), tx(), None, 1000, &l));
+    let (watcher, mut events) = mpsc::channel(WS_TX_CAPACITY);
+    inner.watchers.entry("aaaaaaaa".into()).or_default().insert(1, watcher);
     let state = AppState { inner: Arc::new(RwLock::new(inner)), limits: l.clone() };
     {
         let mut guard = state.inner.write().await;
-        assert_eq!(guard.disconnect_device("a", 1, true), (true, false));
+        assert_eq!(guard.disconnect_device("aaaaaaaa", 1, true), (true, false));
     }
     let writer = tokio::spawn(std::future::pending::<()>());
     let stopping = tokio::spawn(stop_writer(writer));
     {
         let mut guard = state.inner.write().await;
-        registered_token(guard.register("a", 2, "new".into(), tx(), Some(&token), 1001, &l));
+        registered_token(guard.register("aaaaaaaa", 2, "new".into(), tx(), Some(&token), 1001, &l));
     }
-    broadcast_update(&state, "a", "new").await;
+    broadcast_update(&state, "aaaaaaaa", "new").await;
     stopping.await.unwrap();
     let event = |message: Message| match message { Message::Text(text) => serde_json::from_str::<serde_json::Value>(&text).unwrap(), _ => panic!("text event") };
     assert_eq!(event(events.try_recv().expect("断开必须同步排离线"))["type"], "offline");
@@ -350,10 +351,10 @@ async fn offline_is_queued_before_replacement_update_while_old_writer_stalls() {
     assert!(events.try_recv().is_err(), "写端收尾不能再发迟到离线");
     {
         let mut guard = state.inner.write().await;
-        assert_eq!(guard.disconnect_device("a", 1, true), (false, true));
+        assert_eq!(guard.disconnect_device("aaaaaaaa", 1, true), (false, true));
     }
     assert!(events.try_recv().is_err(), "旧连接不能为新记录发offline");
-    assert_eq!(snapshot(&state, "a").await, (true, Some("new".into())));
+    assert_eq!(snapshot(&state, "aaaaaaaa").await, (true, Some("new".into())));
 }
 
 fn text_event(message: Message) -> serde_json::Value {
@@ -363,15 +364,15 @@ fn text_event(message: Message) -> serde_json::Value {
     }
 }
 
-fn channel() -> (Tx, mpsc::UnboundedReceiver<Message>) {
-    mpsc::unbounded_channel()
+fn channel() -> (Tx, mpsc::Receiver<Message>) {
+    mpsc::channel(WS_TX_CAPACITY)
 }
 
 #[test]
 fn ask_without_an_online_device_is_refused() {
     let mut inner = Inner::new(1000.0);
     let (asker, _asker_rx) = channel();
-    assert!(!inner.ask_device("a", 1, asker));
+    assert!(!inner.ask_device("aaaaaaaa", 1, asker));
     assert!(inner.diagnose_waiters.is_empty());
 }
 
@@ -381,24 +382,24 @@ fn answer_reaches_only_the_waiter_of_that_connection() {
     let mut inner = Inner::new(1000.0);
     let (device, mut device_rx) = channel();
     assert!(matches!(
-        inner.register("a", 7, "pa".into(), device, None, 1000, &l),
+        inner.register("aaaaaaaa", 7, "pa".into(), device, None, 1000, &l),
         RegisterOutcome::Ok { .. }
     ));
     let (asker, mut asker_rx) = channel();
-    assert!(inner.ask_device("a", 11, asker));
+    assert!(inner.ask_device("aaaaaaaa", 11, asker));
     assert_eq!(text_event(device_rx.try_recv().expect("设备要收到 ask"))["type"], "ask");
 
     // 旧连接（换了号的那条）回话不算数，等待位不动。
-    assert!(!inner.answer_diagnosis("a", 8, "stale".into()));
-    assert!(inner.diagnose_waiters.contains_key("a"));
+    assert!(!inner.answer_diagnosis("aaaaaaaa", 8, "stale".into()));
+    assert!(inner.diagnose_waiters.contains_key("aaaaaaaa"));
     assert!(asker_rx.try_recv().is_err());
 
-    assert!(inner.answer_diagnosis("a", 7, "sealed".into()));
+    assert!(inner.answer_diagnosis("aaaaaaaa", 7, "sealed".into()));
     let answer = text_event(asker_rx.try_recv().expect("APP 要收到 diagnosis"));
     assert_eq!(answer["type"], "diagnosis");
     assert_eq!(answer["payload"], "sealed");
     assert!(inner.diagnose_waiters.is_empty());
-    assert!(!inner.answer_diagnosis("a", 7, "again".into()));
+    assert!(!inner.answer_diagnosis("aaaaaaaa", 7, "again".into()));
 }
 
 #[test]
@@ -407,12 +408,12 @@ fn device_going_offline_tells_the_waiting_app() {
     let mut inner = Inner::new(1000.0);
     let (device, _device_rx) = channel();
     assert!(matches!(
-        inner.register("a", 7, "pa".into(), device, None, 1000, &l),
+        inner.register("aaaaaaaa", 7, "pa".into(), device, None, 1000, &l),
         RegisterOutcome::Ok { .. }
     ));
     let (asker, mut asker_rx) = channel();
-    assert!(inner.ask_device("a", 11, asker));
-    assert_eq!(inner.disconnect_device("a", 7, true), (true, false));
+    assert!(inner.ask_device("aaaaaaaa", 11, asker));
+    assert_eq!(inner.disconnect_device("aaaaaaaa", 7, true), (true, false));
     let event = text_event(asker_rx.try_recv().expect("等结果的那位要被告知"));
     assert_eq!(event["type"], "diagnosis_unavailable");
     assert_eq!(event["reason"], "device_offline");
@@ -425,14 +426,14 @@ fn closing_the_asking_connection_clears_only_its_own_slot() {
     let mut inner = Inner::new(1000.0);
     let (device, _device_rx) = channel();
     assert!(matches!(
-        inner.register("a", 7, "pa".into(), device, None, 1000, &l),
+        inner.register("aaaaaaaa", 7, "pa".into(), device, None, 1000, &l),
         RegisterOutcome::Ok { .. }
     ));
     let (asker, _asker_rx) = channel();
-    assert!(inner.ask_device("a", 11, asker));
-    inner.drop_diagnose_waiter("a", 12);
-    assert!(inner.diagnose_waiters.contains_key("a"));
-    inner.drop_diagnose_waiter("a", 11);
+    assert!(inner.ask_device("aaaaaaaa", 11, asker));
+    inner.drop_diagnose_waiter("aaaaaaaa", 12);
+    assert!(inner.diagnose_waiters.contains_key("aaaaaaaa"));
+    inner.drop_diagnose_waiter("aaaaaaaa", 11);
     assert!(inner.diagnose_waiters.is_empty());
 }
 
@@ -519,17 +520,17 @@ async fn push_tokens_survive_restart() {
     let state = AppState::open(l.clone(), &token_path, Some(&push_path)).unwrap();
     let instance_token = {
         let mut inner = state.inner.write().await;
-        let token = registered_token(inner.register("a", 1, "addr".into(), tx(), None, 100, &l));
+        let token = registered_token(inner.register("aaaaaaaa", 1, "addr".into(), tx(), None, 100, &l));
         inner
-            .upsert_push_token("a", "phone", push_entry("t1", "production", 10), &l)
+            .upsert_push_token("aaaaaaaa", "phone", push_entry("t1", "production", 10), &l)
             .unwrap();
         token
     };
     drop(state);
     let state = AppState::open(l.clone(), &token_path, Some(&push_path)).unwrap();
     let inner = state.inner.read().await;
-    assert!(inner.verify_instance_token("a", &instance_token));
-    let targets = inner.push_targets_of("a", "");
+    assert!(inner.verify_instance_token("aaaaaaaa", &instance_token));
+    let targets = inner.push_targets_of("aaaaaaaa", "");
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0].1.token, "t1");
     assert_eq!(targets[0].1.env, "production");
@@ -544,12 +545,12 @@ async fn dead_token_removal_survives_restart() {
     {
         let mut inner = state.inner.write().await;
         inner
-            .upsert_push_token("a", "phone", push_entry("t1", "production", 10), &l)
+            .upsert_push_token("aaaaaaaa", "phone", push_entry("t1", "production", 10), &l)
             .unwrap();
         // 只删登记时那一枚：期间手机换了新令牌，旧结论不能把新记录删掉。
-        inner.delete_push_token_if_matches("a", "phone", "stale");
+        inner.delete_push_token_if_matches("aaaaaaaa", "phone", "stale");
         assert_eq!(inner.push_tokens.len(), 1);
-        inner.delete_push_token_if_matches("a", "phone", "t1");
+        inner.delete_push_token_if_matches("aaaaaaaa", "phone", "t1");
         assert!(inner.push_tokens.is_empty());
     }
     drop(state);
@@ -564,13 +565,13 @@ async fn push_env_follows_the_endpoint_that_answered() {
     let state = AppState::open(l.clone(), &path, None).unwrap();
     let mut inner = state.inner.write().await;
     inner
-        .upsert_push_token("a", "phone", push_entry("t1", "production", 10), &l)
+        .upsert_push_token("aaaaaaaa", "phone", push_entry("t1", "production", 10), &l)
         .unwrap();
     // 令牌已经换过了：旧那一发得出的环境结论作废。
-    inner.set_push_env("a", "phone", "old-token", "sandbox", &l).unwrap();
-    assert_eq!(inner.push_tokens[&("a".into(), "phone".into())].env, "production");
-    inner.set_push_env("a", "phone", "t1", "sandbox", &l).unwrap();
-    assert_eq!(inner.push_tokens[&("a".into(), "phone".into())].env, "sandbox");
+    inner.set_push_env("aaaaaaaa", "phone", "old-token", "sandbox", &l).unwrap();
+    assert_eq!(inner.push_tokens[&("aaaaaaaa".into(), "phone".into())].env, "production");
+    inner.set_push_env("aaaaaaaa", "phone", "t1", "sandbox", &l).unwrap();
+    assert_eq!(inner.push_tokens[&("aaaaaaaa".into(), "phone".into())].env, "sandbox");
 }
 
 #[tokio::test]
@@ -580,19 +581,19 @@ async fn push_targets_cover_all_devices_or_one() {
     let state = AppState::open(l.clone(), &path, None).unwrap();
     let mut inner = state.inner.write().await;
     inner
-        .upsert_push_token("a", "phone-1", push_entry("t1", "production", 10), &l)
+        .upsert_push_token("aaaaaaaa", "phone-1", push_entry("t1", "production", 10), &l)
         .unwrap();
     inner
-        .upsert_push_token("a", "phone-2", push_entry("t2", "production", 20), &l)
+        .upsert_push_token("aaaaaaaa", "phone-2", push_entry("t2", "production", 20), &l)
         .unwrap();
     inner
-        .upsert_push_token("b", "phone-1", push_entry("t3", "production", 30), &l)
+        .upsert_push_token("bbbbbbbb", "phone-1", push_entry("t3", "production", 30), &l)
         .unwrap();
-    assert_eq!(inner.push_targets_of("a", "").len(), 2);
-    let one = inner.push_targets_of("a", "phone-2");
+    assert_eq!(inner.push_targets_of("aaaaaaaa", "").len(), 2);
+    let one = inner.push_targets_of("aaaaaaaa", "phone-2");
     assert_eq!(one.len(), 1);
     assert_eq!(one[0].1.token, "t2");
-    assert_eq!(inner.push_targets_of("a", "phone-9").len(), 0);
+    assert_eq!(inner.push_targets_of("aaaaaaaa", "phone-9").len(), 0);
 }
 
 #[tokio::test]
@@ -603,12 +604,12 @@ async fn push_rate_limit_is_per_instance() {
     let mut inner = state.inner.write().await;
     let mut allowed = 0;
     for _ in 0..100 {
-        if inner.push_allowed("a") {
+        if inner.push_allowed("aaaaaaaa") {
             allowed += 1;
         }
     }
     assert_eq!(allowed, crate::push::PUSH_BURST as usize);
-    assert!(inner.push_allowed("b"), "别的实例不共用这个桶");
+    assert!(inner.push_allowed("bbbbbbbb"), "别的实例不共用这个桶");
 }
 
 #[tokio::test]
@@ -619,11 +620,11 @@ async fn push_token_table_evicts_least_recently_updated() {
     let state = AppState::open(l.clone(), &path, None).unwrap();
     let mut inner = state.inner.write().await;
     inner
-        .upsert_push_token("a", "phone-1", push_entry("t1", "production", 10), &l)
+        .upsert_push_token("aaaaaaaa", "phone-1", push_entry("t1", "production", 10), &l)
         .unwrap();
     inner
-        .upsert_push_token("a", "phone-2", push_entry("t2", "production", 20), &l)
+        .upsert_push_token("aaaaaaaa", "phone-2", push_entry("t2", "production", 20), &l)
         .unwrap();
     assert_eq!(inner.push_tokens.len(), 1);
-    assert!(inner.push_tokens.contains_key(&("a".into(), "phone-2".into())));
+    assert!(inner.push_tokens.contains_key(&("aaaaaaaa".into(), "phone-2".into())));
 }

@@ -1,4 +1,5 @@
 // 本次改动：偏好字段改为非 Option、缺失按空对象处理，未覆盖事件仍默认放行。
+// 本次改动：拆出登记行的编码与追加两步，供写锁外落盘；删除入口复用同一份日志。
 //! 推送令牌的追加日志：先落盘，再对外说「这台手机已登记」。
 //!
 //! 与设备令牌那份同一个形状（`token_store.rs`）：一行一条记录，重放得到当前表；
@@ -143,13 +144,13 @@ impl PushStore {
         ))
     }
 
-    pub fn record(
-        &mut self,
+    /// 把一条登记编码成日志行。编码与落盘分开，让调用方能在写锁外追加。
+    pub fn encode_record(
         instance_id: &str,
         device_id: &str,
         entry: &PushEntry,
         removed: Vec<PushKey>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<u8>> {
         let mut bytes = serde_json::to_vec(&Record {
             instance_id: instance_id.to_string(),
             device_id: device_id.to_string(),
@@ -163,7 +164,23 @@ impl PushStore {
                 .collect(),
         })?;
         bytes.push(b'\n');
-        self.write(&bytes)
+        Ok(bytes)
+    }
+
+    pub fn record(
+        &mut self,
+        instance_id: &str,
+        device_id: &str,
+        entry: &PushEntry,
+        removed: Vec<PushKey>,
+    ) -> io::Result<()> {
+        let bytes = Self::encode_record(instance_id, device_id, entry, removed)?;
+        self.append(&bytes)
+    }
+
+    /// 追加一条已编码的日志行（含 fsync）。落盘在写锁外做，只需这把 store 自己的独占锁。
+    pub fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.write(bytes)
     }
 
     /// 摘掉一条令牌。删除也要过日志，否则重启后这枚死令牌又回来了。

@@ -3,3 +3,6 @@
 /rust/data/
 /data/
 *.log
+# 部署环境变量文件含 APNs 密钥，不入库（部署文档指定的名字与通用 *.env 都挡住）。
+dsh-directory.env
+*.env

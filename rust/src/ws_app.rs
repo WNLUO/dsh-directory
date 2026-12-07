@@ -1,3 +1,5 @@
+// 本次改动：升级前校验实例号与帧上限，出站改有界队列，鉴权只认读令牌。
+// 本次改动：握手令牌优先走 Authorization 头，查询串只留作老客户端兼容，不再进访问日志。
 //! APP 侧长连接（`/ws/app`）。 入站静默超时回收且不等待阻塞写端。
 //!
 //! APP 拿着插件转交的令牌连上来，可以查一次（`query`），也可以订阅（`watch`）——
@@ -15,17 +17,20 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 
-use crate::model::{AppIn, AppOut};
+use crate::model::{AppIn, AppOut, MAX_WS_MESSAGE_BYTES};
+use crate::push::bearer;
 use crate::state::{
-    client_ip, ip_acquire, ip_has_room, ip_release, now_secs, snapshot, AppState, Tx,
-    receive_ws, stop_writer, WS_IDLE_TIMEOUT, WS_PING_INTERVAL,
+    client_ip, ip_acquire, ip_has_room, ip_release, now_secs, snapshot, valid_instance_id,
+    AppState, Tx, receive_ws, stop_writer, WS_IDLE_TIMEOUT, WS_PING_INTERVAL, WS_TX_CAPACITY,
 };
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppQuery {
     instance_id: String,
-    token: String,
+    /// 老客户端把令牌放在查询串里；新客户端走 Authorization 头，这里只作兜底。
+    #[serde(default)]
+    token: Option<String>,
 }
 
 pub async fn handler(
@@ -38,17 +43,28 @@ pub async fn handler(
     if !ip_has_room(&state, &ip).await {
         return (StatusCode::TOO_MANY_REQUESTS, "too many connections").into_response();
     }
+    // 实例号形状不对直接 400；读口只认读令牌，老记录那枚两用令牌仍放行。
+    if !valid_instance_id(&query.instance_id) {
+        return (StatusCode::BAD_REQUEST, "invalid instanceId").into_response();
+    }
+    let header_token = bearer(&headers);
+    let token = if header_token.is_empty() {
+        query.token.as_deref().unwrap_or("")
+    } else {
+        header_token.as_str()
+    };
     let authorized = {
         let g = state.inner.read().await;
-        g.tokens
-            .get(&query.instance_id)
-            .map(|entry| entry.token == query.token)
-            .unwrap_or(false)
+        g.verify_read_token(&query.instance_id, token)
     };
     if !authorized {
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
     }
     let instance_id = query.instance_id;
+    // 注册帧先整条收进内存才判大小是内存口子：在握手前就交给 axum 按上限裁。
+    let ws = ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES);
     ws.on_upgrade(move |socket| handle(socket, state, instance_id, ip))
 }
 
@@ -56,7 +72,7 @@ async fn handle(socket: WebSocket, state: AppState, instance_id: String, ip: Str
     ip_acquire(&state, &ip).await;
 
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(WS_TX_CAPACITY);
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             let closing = matches!(&msg, Message::Close(_));
@@ -82,7 +98,9 @@ async fn handle(socket: WebSocket, state: AppState, instance_id: String, ip: Str
         let text = match msg {
             Message::Text(t) => t.to_string(),
             Message::Ping(p) => {
-                let _ = tx.send(Message::Pong(p));
+                if tx.try_send(Message::Pong(p)).is_err() {
+                    break;
+                }
                 continue;
             }
             Message::Close(_) => break,
@@ -91,7 +109,9 @@ async fn handle(socket: WebSocket, state: AppState, instance_id: String, ip: Str
         match serde_json::from_str::<AppIn>(&text) {
             Ok(AppIn::Query) => {
                 let (online, payload) = snapshot(&state, &instance_id).await;
-                send_snapshot(&tx, &instance_id, online, payload);
+                if !send_snapshot(&tx, &instance_id, online, payload) {
+                    break;
+                }
             }
             Ok(AppIn::Watch) => {
                 // 注册订阅、刷新关注时间、读取当前载荷，一次性在同一把写锁里完成。
@@ -111,7 +131,9 @@ async fn handle(socket: WebSocket, state: AppState, instance_id: String, ip: Str
                     }
                 };
                 watching = true;
-                send_snapshot(&tx, &instance_id, online, payload);
+                if !send_snapshot(&tx, &instance_id, online, payload) {
+                    break;
+                }
             }
             Ok(AppIn::Unwatch) => {
                 if watching {
@@ -135,9 +157,9 @@ async fn handle(socket: WebSocket, state: AppState, instance_id: String, ip: Str
                     let delivered = g.ask_device(&instance_id, asker_id, tx.clone());
                     (asker_id, delivered)
                 };
-                if delivered {
+                let sent = if delivered {
                     awaiting_diagnosis = Some(asker_id);
-                    send_json(&tx, &AppOut::Asked { instance_id: instance_id.clone() });
+                    send_json(&tx, &AppOut::Asked { instance_id: instance_id.clone() })
                 } else {
                     send_json(
                         &tx,
@@ -145,11 +167,16 @@ async fn handle(socket: WebSocket, state: AppState, instance_id: String, ip: Str
                             instance_id: instance_id.clone(),
                             reason: "device_offline".into(),
                         },
-                    );
+                    )
+                };
+                if !sent {
+                    break;
                 }
             }
             Err(_) => {
-                send_json(&tx, &AppOut::Error { message: "bad message".into() });
+                if !send_json(&tx, &AppOut::Error { message: "bad message".into() }) {
+                    break;
+                }
             }
         }
     }
@@ -172,7 +199,7 @@ async fn handle(socket: WebSocket, state: AppState, instance_id: String, ip: Str
     ip_release(&state, &ip).await;
 }
 
-fn send_snapshot(tx: &Tx, instance_id: &str, online: bool, payload: Option<String>) {
+fn send_snapshot(tx: &Tx, instance_id: &str, online: bool, payload: Option<String>) -> bool {
     send_json(
         tx,
         &AppOut::Snapshot {
@@ -180,11 +207,13 @@ fn send_snapshot(tx: &Tx, instance_id: &str, online: bool, payload: Option<Strin
             online,
             payload,
         },
-    );
+    )
 }
 
-fn send_json(tx: &Tx, out: &AppOut) {
+fn send_json(tx: &Tx, out: &AppOut) -> bool {
     if let Ok(payload) = serde_json::to_string(out) {
-        let _ = tx.send(Message::Text(payload.into()));
+        tx.try_send(Message::Text(payload.into())).is_ok()
+    } else {
+        false
     }
 }

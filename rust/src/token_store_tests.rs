@@ -1,3 +1,4 @@
+// 本次改动：令牌记录构造补读令牌与过期字段，按老形状留空。
 //! 令牌日志的重启读取、写入失败、压缩和未完成尾记录验证。
 
 use super::*;
@@ -11,7 +12,9 @@ fn path() -> PathBuf {
 fn entry(token: &str, last_seen: u64) -> TokenEntry {
     TokenEntry {
         token: token.into(),
+        read_token: None,
         last_seen,
+        expires_at: None,
     }
 }
 

@@ -1,3 +1,4 @@
+// 本次改动：注册回执多带一枚读令牌，WS 帧上限按载荷上限留余量。
 //! 线上协议的数据形状（设备↔总控、APP↔总控）。
 //!
 //! **总控是盲的**：设备上报的是一段用「实例历史密钥（HK）」加出来的密文信封（`payload`），
@@ -8,6 +9,10 @@ use serde::{Deserialize, Serialize};
 
 /// 单次上报载荷的上限（密文信封 JSON 的字节数）。超了直接拒，避免被塞超大 blob。
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// 单条 WebSocket 文本帧的上限：密文载荷上限 + 信封字段与转义的余量。
+/// 在 `on_upgrade` 前设给 axum，注册帧不会再先整条收进内存才判大小。
+pub const MAX_WS_MESSAGE_BYTES: usize = MAX_PAYLOAD_BYTES + 1024;
 
 /// 设备 → 总控。
 #[derive(Debug, Deserialize)]
@@ -25,8 +30,14 @@ pub enum DeviceIn {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DeviceOut {
-    /// 注册成功，带回这台设备的令牌。插件留着它，交给 APP。
-    Registered { instance_id: String, token: String },
+    /// 注册成功，带回这台设备的令牌。新记录另带一枚读令牌给 APP；
+    /// 老记录没有那一格，插件与 APP 仍只认 `token`（服务端按老形状两用）。
+    Registered {
+        instance_id: String,
+        token: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        read_token: Option<String>,
+    },
     /// 一次更新已被收下。
     Updated,
     /// 有 APP 请这台设备做一次自检。**不带任何内容**：总控不告诉设备是谁问的，也不需要。

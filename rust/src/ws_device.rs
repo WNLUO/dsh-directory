@@ -1,3 +1,4 @@
+// 本次改动：升级前校验实例号与帧上限，出站改有界队列，注册收读写令牌并顶掉旧连接。
 //! 设备侧长连接：注册令牌持久成功后才回执并发布在线地址。 入站静默超时回收且不等待阻塞写端。
 //! 被容量淘汰的设备由这里补广播离线，订阅方不会停在旧地址。
 //!
@@ -18,11 +19,11 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 
-use crate::model::{DeviceIn, DeviceOut, MAX_PAYLOAD_BYTES};
+use crate::model::{DeviceIn, DeviceOut, MAX_PAYLOAD_BYTES, MAX_WS_MESSAGE_BYTES};
 use crate::state::{
     broadcast_offline, broadcast_update, client_ip, ip_acquire, ip_has_room, ip_release, now_secs,
-    record_reg_fail, reg_fail_throttled, AppState, RegisterOutcome, Tx, receive_ws, stop_writer,
-    WS_IDLE_TIMEOUT, WS_PING_INTERVAL,
+    record_reg_fail, reg_fail_throttled, valid_instance_id, AppState, RegisterOutcome, Tx,
+    receive_ws, stop_writer, WS_IDLE_TIMEOUT, WS_PING_INTERVAL, WS_TX_CAPACITY,
 };
 
 #[derive(Debug, Deserialize)]
@@ -49,6 +50,14 @@ pub async fn handler(
         return (StatusCode::TOO_MANY_REQUESTS, "too many connections").into_response();
     }
     let DeviceQuery { instance_id, token } = query;
+    // 实例号形状不对直接在升级前挡掉，别让它刷进令牌表。
+    if !valid_instance_id(&instance_id) {
+        return (StatusCode::BAD_REQUEST, "invalid instanceId").into_response();
+    }
+    // 注册帧先整条收进内存才判大小是内存口子：在握手前就交给 axum 按上限裁。
+    let ws = ws
+        .max_message_size(MAX_WS_MESSAGE_BYTES)
+        .max_frame_size(MAX_WS_MESSAGE_BYTES);
     ws.on_upgrade(move |socket| handle(socket, state, instance_id, ip, token))
 }
 
@@ -63,7 +72,7 @@ async fn handle(
     let started = std::time::Instant::now();
 
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Message>(WS_TX_CAPACITY);
     let writer = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             let closing = matches!(&msg, Message::Close(_));
@@ -89,7 +98,10 @@ async fn handle(
         let text = match msg {
             Message::Text(t) => t.to_string(),
             Message::Ping(p) => {
-                let _ = tx.send(Message::Pong(p));
+                if tx.try_send(Message::Pong(p)).is_err() {
+                    reason = "queue_full";
+                    break;
+                }
                 continue;
             }
             Message::Close(_) => {
@@ -124,18 +136,26 @@ async fn handle(
                     )
                 };
                 match outcome {
-                    RegisterOutcome::Ok { token, evicted } => {
+                    RegisterOutcome::Ok { token, read_token, evicted, superseded: old_control } => {
                         for (evicted_id, control) in evicted {
-                            let _ = control.send(Message::Close(None));
+                            let _ = control.try_send(Message::Close(None));
                             broadcast_offline(&state, &evicted_id).await;
                         }
-                        send_json(
+                        // 同号被新连接顶掉：只让旧宿主立刻断开重连，不发离线。
+                        if let Some(control) = old_control {
+                            let _ = control.try_send(Message::Close(None));
+                        }
+                        if !send_json(
                             &tx,
                             &DeviceOut::Registered {
                                 instance_id: instance_id.clone(),
                                 token,
+                                read_token,
                             },
-                        );
+                        ) {
+                            reason = "queue_full";
+                            break;
+                        }
                         broadcast_update(&state, &instance_id, &payload).await;
                         registered = true;
                         eprintln!(
@@ -163,6 +183,11 @@ async fn handle(
                         reason = "token_store_unavailable";
                         break;
                     }
+                    RegisterOutcome::InvalidInstanceId => {
+                        send_json(&tx, &DeviceOut::Error { message: "bad instanceId".into() });
+                        reason = "invalid_instance_id";
+                        break;
+                    }
                     RegisterOutcome::Unauthorized => {
                         // 扣该 IP 一次未授权额度；连续刷到额度耗尽，后续握手直接被 429。
                         record_reg_fail(&state, &ip).await;
@@ -183,11 +208,17 @@ async fn handle(
             }
             Ok(DeviceIn::Update { payload }) => {
                 if !registered {
-                    send_json(&tx, &DeviceOut::Error { message: "send register first".into() });
+                    if !send_json(&tx, &DeviceOut::Error { message: "send register first".into() }) {
+                        reason = "queue_full";
+                        break;
+                    }
                     continue;
                 }
                 if payload.len() > MAX_PAYLOAD_BYTES {
-                    send_json(&tx, &DeviceOut::Error { message: "payload too large".into() });
+                    if !send_json(&tx, &DeviceOut::Error { message: "payload too large".into() }) {
+                        reason = "queue_full";
+                        break;
+                    }
                     continue;
                 }
                 let owned = {
@@ -201,20 +232,32 @@ async fn handle(
                     }
                 };
                 if owned {
-                    send_json(&tx, &DeviceOut::Updated);
+                    if !send_json(&tx, &DeviceOut::Updated) {
+                        reason = "queue_full";
+                        break;
+                    }
                     broadcast_update(&state, &instance_id, &payload).await;
                 } else {
                     // 记录已被淘汰 / 换了一条连接：让设备重新注册。
-                    send_json(&tx, &DeviceOut::Error { message: "send register first".into() });
+                    if !send_json(&tx, &DeviceOut::Error { message: "send register first".into() }) {
+                        reason = "queue_full";
+                        break;
+                    }
                 }
             }
             Ok(DeviceIn::Answer { payload }) => {
                 if !registered {
-                    send_json(&tx, &DeviceOut::Error { message: "send register first".into() });
+                    if !send_json(&tx, &DeviceOut::Error { message: "send register first".into() }) {
+                        reason = "queue_full";
+                        break;
+                    }
                     continue;
                 }
                 if payload.len() > MAX_PAYLOAD_BYTES {
-                    send_json(&tx, &DeviceOut::Error { message: "payload too large".into() });
+                    if !send_json(&tx, &DeviceOut::Error { message: "payload too large".into() }) {
+                        reason = "queue_full";
+                        break;
+                    }
                     continue;
                 }
                 // 只转给此刻在等这份答案的那一条 APP 连接；没人等就丢掉（对方关了弹窗）。
@@ -225,7 +268,10 @@ async fn handle(
                 };
             }
             Err(_) => {
-                send_json(&tx, &DeviceOut::Error { message: "bad message".into() });
+                if !send_json(&tx, &DeviceOut::Error { message: "bad message".into() }) {
+                    reason = "queue_full";
+                    break;
+                }
             }
         }
     }
@@ -250,8 +296,10 @@ async fn handle(
     ip_release(&state, &ip).await;
 }
 
-fn send_json(tx: &Tx, out: &DeviceOut) {
+fn send_json(tx: &Tx, out: &DeviceOut) -> bool {
     if let Ok(payload) = serde_json::to_string(out) {
-        let _ = tx.send(Message::Text(payload.into()));
+        tx.try_send(Message::Text(payload.into())).is_ok()
+    } else {
+        false
     }
 }
