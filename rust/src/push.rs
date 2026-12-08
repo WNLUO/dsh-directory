@@ -1,15 +1,21 @@
+// 本次改动：推送按平台分派，登记口规范化平台，并新增鸿蒙 HMS Push Kit 发送。
 // 本次改动：APP 登记口认读令牌，宿主的撤销与发送口认写令牌。
 // 本次改动：登记入口直接写偏好值，并去掉老插件按 category 猜 pending 的兜底。
 // 本次改动：登记令牌桶前置、落盘移出写锁，新增按设备撤销，APNs 失败按类别记日志。
-//! 苹果离线推送：总控持一把 APNs 密钥，替所有实例给它们的手机发通知。
+//! 离线推送：总控持 APNs 与鸿蒙 HMS 两套凭据，替所有实例给它们的手机发通知。
 //!
 //! 为什么在这里而不是中转：中转是「一人一台」（还有大量自建），密钥配在那儿等于每台都得配一遍；
 //! 总控是全项目唯一一台共用的服务器，配一次所有中转都通。
 //!
-//! 鉴权用 **token-based**（`.p8` 密钥 + provider JWT），不用证书：密钥不过期，一把能推该团队
+//! 苹果鉴权用 **token-based**（`.p8` 密钥 + provider JWT），不用证书：密钥不过期，一把能推该团队
 //! 全部 App。三样配置：`APNS_KEY`（.p8 内容或路径）、`APNS_KEY_ID`、`APNS_TEAM_ID`，外加
-//! `APNS_TOPIC`（App 的 bundle id，默认 `com.dsh.mobile`）。**缺任何一样，推送就是关的**——
-//! 没配密钥的部署照常跑地址目录，只是不发通知。
+//! `APNS_TOPIC`（App 的 bundle id，默认 `com.dsh.mobile`）。**缺任何一样，APNs 就是关的**——
+//! 没配密钥的部署照常跑地址目录，只是不发苹果通知。
+//!
+//! 鸿蒙走 Push Kit V3（HarmonyOS 5 / NEXT）：`HMS_PROJECT_ID` 与
+//! `HMS_SERVICE_ACCOUNT_FILE`（AGC 服务账号 JSON）齐全才开。用服务账号私钥签 PS256 JWT
+//! 直接作 Bearer 凭据，调 `v3/{projectId}/messages:send`。缺任何一样只关鸿蒙，不影响
+//! APNs 与地址目录。
 //!
 //! 环境：开发构建拿到的令牌属于沙盒，TestFlight / App Store 的属于生产，两端点不通用。令牌
 //! 登记时没带环境就按生产记；真发的时候若苹果回 `BadDeviceToken`，换另一个端点再试一次，
@@ -35,6 +41,9 @@ use axum::{
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
 use p256::pkcs8;
+use ring::rand::SystemRandom;
+use ring::signature::{RsaKeyPair, RSA_PSS_SHA256};
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::push_store::PushEntry;
@@ -103,6 +112,19 @@ const APNS_SANDBOX: &str = "https://api.sandbox.push.apple.com";
 /// 默认通知的 topic 就是 App 的 bundle id。
 const DEFAULT_TOPIC: &str = "com.dsh.mobile";
 
+/// 鸿蒙 Push Kit：服务账号 JWT 的 audience 与按 projectId 发送的入口。
+const HMS_JWT_AUD: &str = "https://oauth-login.cloud.huawei.com/oauth2/v3/token";
+const HMS_SEND_BASE: &str = "https://push-api.cloud.huawei.com/v3";
+/// Push Kit 的业务成功码；HTTP 200 不等于发成功，要看这个。
+const HMS_SUCCESS: &str = "80000000";
+/// 服务账号 JWT 有效期一小时；提前一分钟换新的，避免拿着刚好到点的令牌去发。
+const HMS_JWT_LIFETIME: u64 = 3600;
+const HMS_JWT_REFRESH_MARGIN: Duration = Duration::from_secs(60);
+/// APNs provider token 苹果认 30 分钟。同一 token 必须复用：每条推送现签一份新 JWT 会被苹果
+/// 判成 provider token 更新太频繁（429 TooManyProviderTokenUpdates）。提前一分钟换。
+const APNS_JWT_LIFETIME: u64 = 1800;
+const APNS_JWT_REFRESH_MARGIN: Duration = Duration::from_secs(60);
+
 /// 一条载荷要守的字节预算。APNs 硬上限 4096，留出余量：超过就先降级再发。
 const PAYLOAD_BUDGET: usize = 3800;
 
@@ -159,6 +181,136 @@ impl ApnsConfig {
     }
 }
 
+#[derive(Deserialize)]
+struct ServiceAccountFile {
+    #[serde(default)]
+    key_id: String,
+    #[serde(default)]
+    private_key: String,
+    /// 官方服务账号文件用 sub_account 作 JWT 的 iss；有的导出里叫 client_id。
+    #[serde(default)]
+    sub_account: String,
+    #[serde(default)]
+    client_id: String,
+}
+
+/// 一份可用的鸿蒙推送配置。项目 ID 与服务账号文件都齐才算配置过。
+#[derive(Clone)]
+pub struct HmsConfig {
+    pub project_id: String,
+    key_id: String,
+    sub_account: String,
+    key: Arc<RsaKeyPair>,
+}
+
+impl HmsConfig {
+    /// 从部署配置装配；任一要素缺失 / 服务账号文件读不了都返回 `Err`，
+    /// 调用方据此只关鸿蒙推送。
+    pub fn from_env() -> Result<Self, String> {
+        let project_id = non_empty("HMS_PROJECT_ID")?;
+        let path = non_empty("HMS_SERVICE_ACCOUNT_FILE")?;
+        Self::from_file(&project_id, &path)
+    }
+
+    fn from_file(project_id: &str, path: &str) -> Result<Self, String> {
+        let account = read_service_account(path)?;
+        let sub_account = if account.sub_account.trim().is_empty() {
+            account.client_id.to_string()
+        } else {
+            account.sub_account.to_string()
+        };
+        Self::from_parts(project_id, &account.key_id, &sub_account, &account.private_key)
+    }
+
+    /// 显式装配（测试用它避开环境变量与服务账号文件路径）。
+    fn from_parts(
+        project_id: &str,
+        key_id: &str,
+        sub_account: &str,
+        private_key: &str,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            project_id: required("HMS_PROJECT_ID", project_id)?,
+            key_id: required("服务账号 key_id", key_id)?,
+            sub_account: required("服务账号 sub_account", sub_account)?,
+            key: Arc::new(rsa_key_from_pem(private_key)?),
+        })
+    }
+
+    fn sign_jwt(&self, now: u64) -> Result<String, String> {
+        let header = json!({ "alg": "PS256", "typ": "JWT", "kid": self.key_id });
+        let claims = json!({
+            "aud": HMS_JWT_AUD,
+            "iss": self.sub_account,
+            "iat": now,
+            "exp": now + HMS_JWT_LIFETIME,
+        });
+        let signing_input = format!(
+            "{}.{}",
+            base64_url(&serde_json::to_vec(&header).map_err(|error| error.to_string())?),
+            base64_url(&serde_json::to_vec(&claims).map_err(|error| error.to_string())?),
+        );
+        let mut signature = vec![0u8; self.key.public().modulus_len()];
+        self.key
+            .sign(
+                &RSA_PSS_SHA256,
+                &SystemRandom::new(),
+                signing_input.as_bytes(),
+                &mut signature,
+            )
+            .map_err(|_| "服务账号私钥签名失败".to_string())?;
+        Ok(format!("{signing_input}.{}", base64_url(&signature)))
+    }
+}
+
+fn required(name: &str, value: &str) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        Err(format!("{name} not set"))
+    } else {
+        Ok(value.to_string())
+    }
+}
+
+/// AGC 服务账号 JSON：路径（支持 `~/`）指向下载下来的 `*_private.json`。
+fn read_service_account(raw: &str) -> Result<ServiceAccountFile, String> {
+    let path = if let Some(rest) = raw.trim().strip_prefix("~/") {
+        let home = std::env::var("HOME").map_err(|_| "HMS_SERVICE_ACCOUNT_FILE 带了 ~ 但拿不到 HOME".to_string())?;
+        std::path::PathBuf::from(home).join(rest)
+    } else {
+        std::path::PathBuf::from(raw.trim())
+    };
+    let text = std::fs::read_to_string(&path)
+        .map_err(|error| format!("服务账号文件读不到（{}）：{error}", path.display()))?;
+    let account: ServiceAccountFile = serde_json::from_str(&text)
+        .map_err(|error| format!("服务账号文件不是合法 JSON：{error}"))?;
+    if account.private_key.trim().is_empty() {
+        return Err("服务账号文件缺 private_key".to_string());
+    }
+    if account.key_id.trim().is_empty() {
+        return Err("服务账号文件缺 key_id".to_string());
+    }
+    if account.sub_account.trim().is_empty() && account.client_id.trim().is_empty() {
+        return Err("服务账号文件缺 sub_account / client_id".to_string());
+    }
+    Ok(account)
+}
+
+/// 服务账号私钥是 PKCS#8 PEM（有时把换行存成字面量 `\n`）。
+fn rsa_key_from_pem(pem: &str) -> Result<RsaKeyPair, String> {
+    use base64::Engine as _;
+    let normalized = pem.replace("\\n", "\n").replace('\r', "");
+    let body = normalized
+        .lines()
+        .filter(|line| !line.starts_with("-----") && !line.trim().is_empty())
+        .collect::<String>();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(body.as_bytes())
+        .map_err(|error| format!("服务账号 private_key 的 base64 段解不开：{error}"))?;
+    RsaKeyPair::from_pkcs8(&der)
+        .map_err(|_| "服务账号 private_key 不是可解析的 PKCS#8 RSA 私钥".to_string())
+}
+
 #[derive(Debug)]
 pub struct SendError {
     message: String,
@@ -198,6 +350,7 @@ fn rejected(status: u16, body: &str) -> SendError {
 pub struct ApnsClient {
     config: ApnsConfig,
     http: reqwest::Client,
+    token: Arc<Mutex<Option<ApnsToken>>>,
 }
 
 impl ApnsClient {
@@ -208,12 +361,33 @@ impl ApnsClient {
                 .timeout(Duration::from_secs(10))
                 .build()
                 .expect("reqwest client with timeout"),
+            token: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// 取一份还在有效期内的 provider JWT；没有或快到期才现签一份并缓存。
+    /// 同一份 token 在有效期里反复用，避免被苹果判成更新太频繁。
+    fn cached_jwt(&self) -> String {
+        {
+            let guard = self.token.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(token) = guard.as_ref() {
+                if Instant::now() < token.expires_at {
+                    return token.value.clone();
+                }
+            }
+        }
+        let jwt = self.config.provider_jwt();
+        let ttl = Duration::from_secs(APNS_JWT_LIFETIME).saturating_sub(APNS_JWT_REFRESH_MARGIN);
+        *self.token.lock().unwrap_or_else(|e| e.into_inner()) = Some(ApnsToken {
+            value: jwt.clone(),
+            expires_at: Instant::now() + ttl,
+        });
+        jwt
     }
 
     /// 发一条推送。失败交给调用方记日志；推送是增强通道，不影响地址目录。
     pub async fn send(&self, token: &str, env: &str, payload: &Value) -> Result<(), SendError> {
-        let jwt = self.config.provider_jwt();
+        let jwt = self.cached_jwt();
         let response = self
             .http
             .post(format!("{}/3/device/{}", endpoint(env), token))
@@ -252,13 +426,152 @@ impl ApnsClient {
     }
 }
 
+struct HmsToken {
+    value: String,
+    expires_at: Instant,
+}
+
+struct ApnsToken {
+    value: String,
+    expires_at: Instant,
+}
+
+/// 鸿蒙 Push Kit 出口：缓存服务账号 JWT，按 projectId 发通知。
+#[derive(Clone)]
+pub struct HmsClient {
+    config: HmsConfig,
+    http: reqwest::Client,
+    token: Arc<Mutex<Option<HmsToken>>>,
+}
+
+impl HmsClient {
+    pub fn new(config: HmsConfig) -> Self {
+        Self {
+            config,
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("reqwest client with timeout"),
+            token: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn cached_token(&self) -> Option<String> {
+        let mut guard = self.token.lock().unwrap_or_else(|error| error.into_inner());
+        match guard.as_ref() {
+            Some(token) if Instant::now() < token.expires_at => Some(token.value.clone()),
+            Some(_) => {
+                *guard = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// 服务账号 JWT 本身就是 Bearer 凭据：签一次缓存到到期前一分钟。
+    fn access_token(&self) -> Result<String, SendError> {
+        if let Some(token) = self.cached_token() {
+            return Ok(token);
+        }
+        let token = self.config.sign_jwt(now_secs()).map_err(|message| SendError {
+            message,
+            invalid_token: false,
+            unregistered: false,
+            retryable: false,
+        })?;
+        let ttl = Duration::from_secs(HMS_JWT_LIFETIME).saturating_sub(HMS_JWT_REFRESH_MARGIN);
+        *self.token.lock().unwrap_or_else(|error| error.into_inner()) = Some(HmsToken {
+            value: token.clone(),
+            expires_at: Instant::now() + ttl,
+        });
+        Ok(token)
+    }
+
+    /// 发一条通知；返回 `Err` 时由调用方决定重试或摘令牌。
+    pub async fn send(&self, token: &str, payload: &Value) -> Result<(), SendError> {
+        let access_token = self.access_token()?;
+        let response = self
+            .http
+            .post(hms_send_url(&self.config.project_id))
+            .bearer_auth(access_token)
+            // V3 用请求头区分场景，通知消息固定 push-type: 0。
+            .header("push-type", "0")
+            .json(payload)
+            .send()
+            .await
+            .map_err(|error| network_error("hms", &error))?;
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        let value = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+        let code = value.get("code").and_then(Value::as_str).unwrap_or("");
+        if status.is_success() && code == HMS_SUCCESS {
+            return Ok(());
+        }
+        Err(hms_rejected(status.as_u16(), &value, token))
+    }
+}
+
+/// 网络层失败的统一形状：reqwest 的错误串带完整 URL，不整条进日志。
+fn network_error(prefix: &str, error: &reqwest::Error) -> SendError {
+    let kind = if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else {
+        "request"
+    };
+    SendError {
+        message: format!("{prefix} request failed: {kind}"),
+        invalid_token: false,
+        unregistered: false,
+        retryable: true,
+    }
+}
+
+/// V3 的 80100000 消息形如
+/// `{"illegalTokens":{"tokenFormatError":["tok"]},"success":1,"failure":1}`。
+fn hms_token_format_error(msg: &str, token: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(msg) else {
+        return false;
+    };
+    value
+        .get("illegalTokens")
+        .and_then(|illegal| illegal.get("tokenFormatError"))
+        .and_then(Value::as_array)
+        .map(|tokens| tokens.iter().any(|value| value.as_str() == Some(token)))
+        .unwrap_or(false)
+}
+
+/// 华为的业务错误码转成发送结果。只有明确的「令牌不行」才允许摘记录。
+fn hms_rejected(status: u16, body: &Value, token: &str) -> SendError {
+    let code = body.get("code").and_then(Value::as_str).unwrap_or("");
+    let msg = body.get("msg").and_then(Value::as_str).unwrap_or("");
+    let invalid_token = match code {
+        // 部分 Token 发送成功：V3 把失败清单塞在 msg 的 JSON 里，只有
+        // `tokenFormatError` 里确实有这一枚才算它失效；权益 / 项目类原因不算。
+        "80100000" => hms_token_format_error(msg, token),
+        // 所有 Token 都无效。配置类原因（无推送权益、项目不匹配）不能当成令牌失效。
+        "80300007" => !msg.contains("noPushTypeRight")
+            && !msg.contains("noRight")
+            && !msg.contains("appinfoError"),
+        _ => false,
+    };
+    SendError {
+        message: format!("hms rejected ({status}): code={code}"),
+        invalid_token,
+        unregistered: false,
+        retryable: status == 429 || status >= 500,
+    }
+}
+
 /// 全局出口。启动时配置过才有；其余全部路径先问它。
-static CLIENT: OnceLock<Option<ApnsClient>> = OnceLock::new();
+static APNS_CLIENT: OnceLock<Option<ApnsClient>> = OnceLock::new();
+static HMS_CLIENT: OnceLock<Option<HmsClient>> = OnceLock::new();
 
 /// 装配全局推送出口。配置缺失 / 密钥解析失败都只是打一条日志，**不崩**：
-/// 没配密钥的部署照常提供地址目录。
+/// 没配密钥的部署照常提供地址目录。两套配置互相独立，缺一样只关那一路。
 pub fn init_from_env() {
-    let client = match ApnsConfig::from_env() {
+    let apns = match ApnsConfig::from_env() {
         Ok(config) => {
             println!("dsh-directory: push enabled, topic={}", config.topic);
             Some(ApnsClient::new(config))
@@ -268,16 +581,53 @@ pub fn init_from_env() {
             None
         }
     };
-    let _ = CLIENT.set(client);
+    let hms = match HmsConfig::from_env() {
+        Ok(config) => {
+            println!("dsh-directory: hms push enabled, project_id={}", config.project_id);
+            Some(HmsClient::new(config))
+        }
+        Err(reason) => {
+            println!("dsh-directory: hms push disabled: {reason}");
+            None
+        }
+    };
+    let _ = APNS_CLIENT.set(apns);
+    let _ = HMS_CLIENT.set(hms);
 }
 
-/// 推送开关是否打开（健康检查露出用）。
+/// 任一推送通道打开即可（健康检查露出用）。
 pub fn enabled() -> bool {
-    CLIENT.get().map(|client| client.is_some()).unwrap_or(false)
+    apns_enabled() || hms_enabled()
 }
 
-fn client() -> Option<ApnsClient> {
-    CLIENT.get().and_then(|client| client.as_ref().cloned())
+fn apns_enabled() -> bool {
+    APNS_CLIENT
+        .get()
+        .map(|client| client.is_some())
+        .unwrap_or(false)
+}
+
+fn hms_enabled() -> bool {
+    HMS_CLIENT
+        .get()
+        .map(|client| client.is_some())
+        .unwrap_or(false)
+}
+
+fn apns_client() -> Option<ApnsClient> {
+    APNS_CLIENT.get().and_then(|client| client.as_ref().cloned())
+}
+
+fn hms_client() -> Option<HmsClient> {
+    HMS_CLIENT.get().and_then(|client| client.as_ref().cloned())
+}
+
+/// 令牌登记的平台。老客户端不带这个字段，一律按 iOS 记，行为与以前一致。
+fn normalize_platform(value: Option<&str>) -> &'static str {
+    match value.map(str::trim) {
+        Some("harmony") => "harmony",
+        _ => "ios",
+    }
 }
 
 /// 令牌登记的环境。只有这两个值，别的一律按生产记。
@@ -340,6 +690,39 @@ fn build_payload(
         payload["dshInteraction"] = interaction.clone();
     }
     payload
+}
+
+fn hms_send_url(project_id: &str) -> String {
+    format!("{}/{}/messages:send", HMS_SEND_BASE, project_id)
+}
+
+/// 鸿蒙 V3 通知体。V3 没有 V1 的 `message.data`：入口信息放
+/// `payload.notification.clickAction.data`，点通知时作为 Want 参数交给客户端；
+/// `category` / `clickAction` 在 V3 是必填项。
+fn build_hms_message(token: &str, device_id: &str, title: &str, body: &str, session_id: &str) -> Value {
+    let entry = json!({
+        "to": "recent",
+        "device": device_id,
+        "session": session_id,
+        "title": title,
+    });
+    let dsh_entry = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_string());
+    json!({
+        "payload": {
+            "notification": {
+                "category": "WORK",
+                "title": title,
+                "body": body,
+                "clickAction": {
+                    "actionType": 0,
+                    // 客户端 EntryLinkStore 只认 `dsh_entry` 这个 JSON 串，其余键不要。
+                    "data": { "dsh_entry": dsh_entry },
+                }
+            }
+        },
+        "target": { "token": [token] },
+        "pushOptions": { "testMessage": false },
+    })
 }
 
 /// 载荷字节数（APNs 按这份 JSON 计）。
@@ -504,8 +887,9 @@ async fn authorized(state: &AppState, headers: &HeaderMap, write: bool) -> Resul
     Ok(instance_id)
 }
 
-/// `POST /push/token`：APP 拿到 APNs 令牌就打这里。正文
-/// `{deviceId, token, platform?, env?}`。
+/// `POST /push/token`：APP 拿到系统推送令牌就打这里。正文
+/// `{deviceId, token, platform?, env?, notificationPreferences?}`，`platform` 认 `ios` / `harmony`，
+/// 缺省或认不出按 `ios`（老客户端行为不变）。
 async fn token_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -540,12 +924,7 @@ async fn token_handler(
             json!({ "ok": false, "error": "deviceId and token are required" }),
         );
     }
-    let platform = body
-        .get("platform")
-        .and_then(Value::as_str)
-        .unwrap_or("ios")
-        .trim()
-        .to_string();
+    let platform = normalize_platform(body.get("platform").and_then(Value::as_str)).to_string();
     let env = normalize_env(body.get("env").and_then(Value::as_str)).to_string();
     let notification_preferences = body
         .get("notificationPreferences")
@@ -628,6 +1007,39 @@ async fn token_delete_handler(
     reply(StatusCode::OK, json!({ "ok": true }))
 }
 
+/// 一条通知的内容。苹果与鸿蒙从这一份取标题 / 正文 / 会话，不各判一次业务。
+struct NotificationContent {
+    instance_id: String,
+    title: String,
+    body: String,
+    session_id: String,
+    workspace_id: String,
+    category: String,
+    interaction: Option<Value>,
+}
+
+impl NotificationContent {
+    fn apns_payload(&self) -> Value {
+        let mut payload = build_payload(
+            &self.instance_id,
+            &self.title,
+            &self.body,
+            &self.session_id,
+            &self.category,
+            self.interaction.as_ref(),
+        );
+        if !self.workspace_id.is_empty() {
+            payload["workspaceId"] = json!(self.workspace_id);
+        }
+        fit_payload(&mut payload);
+        payload
+    }
+
+    fn hms_payload(&self, token: &str, device_id: &str) -> Value {
+        build_hms_message(token, device_id, &self.title, &self.body, &self.session_id)
+    }
+}
+
 /// `POST /push/send`：插件在任务收尾 / 待处理卡片出现时打这里。正文
 /// `{title, body?, sessionId?, pushKind?, category?, interaction?, deviceId?}`。
 ///
@@ -701,22 +1113,19 @@ async fn send_handler(
     if targets.is_empty() {
         return reply(StatusCode::OK, json!({ "ok": true, "targets": 0 }));
     }
-    let mut payload = build_payload(
-        &instance_id,
-        &title,
-        body.get("body").and_then(Value::as_str).unwrap_or(""),
-        &session_id,
-        &category,
-        interaction.as_ref(),
-    );
-    if !workspace_id.is_empty() {
-        payload["workspaceId"] = json!(workspace_id);
-    }
-    fit_payload(&mut payload);
+    let content = NotificationContent {
+        instance_id: instance_id.clone(),
+        title: title.clone(),
+        body: body.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
+        session_id: session_id.clone(),
+        workspace_id: workspace_id.clone(),
+        category: category.clone(),
+        interaction: interaction.clone(),
+    };
     let targets_len = targets.len();
     let task_state = state.clone();
     tokio::spawn(async move {
-        dispatch(&task_state, &instance_id, payload, targets).await;
+        dispatch(&task_state, content, targets).await;
     });
     reply(
         StatusCode::OK,
@@ -747,24 +1156,44 @@ async fn send_with_retry(
     }
 }
 
-/// 逐台发。同一份载荷，只有令牌和环境不同。
-async fn dispatch(
-    state: &AppState,
-    instance_id: &str,
-    payload: Value,
-    targets: Vec<(String, PushEntry)>,
-) {
-    let Some(client) = client() else {
-        return;
-    };
+/// 推送服务明确说这枚令牌没了：按值摘，只删登记时那一枚。
+async fn forget_token(state: &AppState, instance_id: &str, device_id: &str, token: &str) {
+    let mut inner = state.inner.write().await;
+    inner.delete_push_token_if_matches(instance_id, device_id, token);
+}
+
+/// 逐台按平台分派：ios 走 APNs，harmony 走 HMS；内容来自同一份 `NotificationContent`。
+async fn dispatch(state: &AppState, content: NotificationContent, targets: Vec<(String, PushEntry)>) {
+    let instance_id = content.instance_id.as_str();
+    let apns_payload = content.apns_payload();
     for (device_id, entry) in targets {
-        let outcome = match send_with_retry(&client, &entry.token, &entry.env, &payload).await {
+        if entry.platform == "harmony" {
+            let Some(client) = hms_client() else {
+                continue;
+            };
+            let payload = content.hms_payload(&entry.token, &device_id);
+            match send_hms_with_retry(&client, &entry.token, &payload).await {
+                Ok(()) => {}
+                Err(error) => {
+                    if error.invalid_token {
+                        forget_token(state, instance_id, &device_id, &entry.token).await;
+                    }
+                    eprintln!("push: hms send failed instance={instance_id} device={device_id}: {error}");
+                }
+            }
+            continue;
+        }
+
+        let Some(client) = apns_client() else {
+            continue;
+        };
+        let outcome = match send_with_retry(&client, &entry.token, &entry.env, &apns_payload).await {
             Ok(()) => Ok(()),
             // 环境猜错（开发版令牌打到生产入口）就换另一头再试一次，成功就改记。
             // 410 是令牌注销了，换环境也一样，直接摘。
             Err(error) if error.invalid_token && !error.unregistered => {
                 let other = other_env(&entry.env);
-                match send_with_retry(&client, &entry.token, other, &payload).await {
+                match send_with_retry(&client, &entry.token, other, &apns_payload).await {
                     Ok(()) => {
                         let mut inner = state.inner.write().await;
                         if let Err(store_error) = inner.set_push_env(
@@ -788,17 +1217,62 @@ async fn dispatch(
         };
         if let Err(error) = outcome {
             if error.invalid_token {
-                let mut inner = state.inner.write().await;
-                inner.delete_push_token_if_matches(instance_id, &device_id, &entry.token);
+                forget_token(state, instance_id, &device_id, &entry.token).await;
             }
             eprintln!("push: send failed instance={instance_id} device={device_id}: {error}");
         }
     }
 }
 
+/// 鸿蒙发一条，抖动类失败再试一次；JWT 到期前会自行换新，不靠这次重试。
+async fn send_hms_with_retry(
+    client: &HmsClient,
+    token: &str,
+    payload: &Value,
+) -> Result<(), SendError> {
+    match client.send(token, payload).await {
+        Err(error) if error.retryable => {
+            tokio::time::sleep(SEND_RETRY_DELAY).await;
+            client.send(token, payload).await
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 测试用 RSA 2048 私钥（本地生成，从未在任何平台注册过）。
+    const TEST_RSA_KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDBvXNcySKN/V33
+yR2MeT35lSNbdU3aVIWmgT+gpp9zE1YsVgKHgEhZFids4594UAocwtxLkT7LzgPx
+pfwzp3N4EWL2Lb081jtIcywmjAuCKdyjjl2hlMDFsfHY7+4fpvbgE0FH/VlZXCqe
+fNztd8SOnVjrf2HRED54NphNmd1puZ7KgfnfEmvona7uAVHEhIBmqJY4lk6EEQAh
+aSIxu2/43YkzgX0dfAMT5LoU3cYaOs7RIjFOhqem3IIyHtgoLgcusMz9aQc5aL2C
+j33DEgaq9fOnngu0QNilzu5wnKzLrMHjTE/UV5NrEUHldEzstRQhZ8zIOOJfkJDj
+2UhgZYYHAgMBAAECggEADMSOeLvsogzjh3PilaJb2jng5aMaaVwOnsV/yveQJIZO
+tIdKjWF/4xcZrAxoMwabU//ngrdkuwutqNw2fbT4YB5NNkoXYY4AxCqK61NpYr+d
+gc3dD8v81EqA1LojKETZmjTKpZLls4TmbiFucdvlwTxPYt23NY7rfwKiEOMl+1SZ
+7eKrryCyswY4Prt/S62yL8UQsuK7KqKOQl0MqXECvmlNGtbZBNWAymN3nXLCBVtx
+4sxa7WXUATKlTEbqDngp/Hx341iUX/23ZeC2Gq81WclSoINsgNHcIsaIc5OTx9l8
+BjwjtTMnrF3syn0BH2xDPUOo2YthfRzInnksj97ECQKBgQDiQt3K5TepU361yLLF
+xzLMRIV0a5jHQAQvJviHXQw/O22pvIMP2+UUtwxCX6Ai2EoE7uHNRC3/hFJ+SVS0
+iS9uE6+3Sy41kS2cSqLPw1QRnxUQzzar9u5ceC6vqevuJCbzztKB5r+QqhKHCINQ
+0opR/mfEryJUokBil0L0gKpxMwKBgQDbNFPGjIhSVgAESrktYSKmHghQGIm0tNzu
+FgrzPKsmGuhnT2b+I2OBIQYbiyKFrG0wLK8hBG76lQQWlbxPC6D6oVlhGjnjG939
+JTAS+giFQgOYd6rTXd8GIMiJkngeLVhozJFmAKDowupj02kYSnOf9tkF87uCJuvo
+KfvrX4D/3QKBgCjZWaGf8ISphl7bdSsv44Ptewqhwlt2u0qoBoapzeQ8nnfeiOr8
+EEfFJHl3OjoQQozRdALTJFrVUO9r3dcaTW3aMAcvk5AoPcvRzcMkyLDFv8/hGUXC
+txYKvKMKUoYUENRDqs25EyzTB7VJXCvjVwWmoKVp2RDemjEyjewGrr7xAoGBAIUS
+7VD5+8BQaU4xtt1vvMMwNEe7vc2whvca9qbXy+ckKradI59hCIVZ8QVDoD+af+bh
+Gahnsp/5WzQCzwEFxEKjNUmXzFCtmESYEOlUVVvgyaID8/bBZCWqPVQXUUiwqp1k
+o1hTRVxJCFZ1/7U5bZxNFU9huhG3YzvcUQ2BOyUZAoGBALoLOOzy+g22/tmXQJS0
+yUHhxD1yZ6oPVOWT2k2FJGJg5iAy31JzWC5Z7IGGztTfXWFs5+hilwHbA1QMoJdt
+m3HL0CbT12FsPh9lI72WFOoA2nTHFhejbdncVLsVhyuOybaV5trcXqySrZyZh0v+
+hI1tF/x9U4NMTHSZ80j0R6IT
+-----END PRIVATE KEY-----
+"#;
 
     /// 一把真实的 ES256 测试私钥（生成后写死在这里；它从未在苹果侧注册过，
     /// 推不出任何真实通知）。
@@ -837,6 +1311,29 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
             ApnsConfig::from_parts("TEAM", "KEYID", "com.dsh.mobile", TEST_KEY).expect("测试密钥应可解析");
         let jwt = config.provider_jwt();
         assert_eq!(jwt.matches('.').count(), 2, "{jwt}");
+    }
+
+    #[test]
+    fn apns_provider_jwt_is_reused_until_expiry() {
+        let config =
+            ApnsConfig::from_parts("TEAM", "KEYID", "com.dsh.mobile", TEST_KEY).expect("测试密钥应可解析");
+        let client = ApnsClient::new(config);
+        let first = client.cached_jwt();
+        let second = client.cached_jwt();
+        // 有效期内必须复用同一份 token，否则苹果按「更新太频繁」回 429。
+        assert_eq!(first, second);
+        assert!(client.token.lock().unwrap().is_some());
+        // 手动把缓存拨到过期，下一次必须重新签并刷新有效期限。
+        {
+            let mut guard = client.token.lock().unwrap();
+            guard.as_mut().unwrap().expires_at = Instant::now() - Duration::from_secs(1);
+        }
+        let refreshed = client.cached_jwt();
+        assert_eq!(refreshed, first, "同一秒内重签的 JWT 内容仍相同");
+        assert!(
+            client.token.lock().unwrap().as_ref().unwrap().expires_at > Instant::now(),
+            "过期后应重新签发并刷新有效期"
+        );
     }
 
     #[test]
@@ -1001,5 +1498,232 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
         assert!(entry.allows("failed", "w1", "s2"));
         // 工作区 id 为空时不查工作区层，直接落到全局。
         assert!(entry.allows("pending", "", "s2"));
+    }
+
+    /// 老客户端不传 platform：按 iOS 记，不能因为多了鸿蒙分支就改老行为。
+    #[test]
+    fn platform_defaults_to_ios_for_old_clients() {
+        assert_eq!(normalize_platform(None), "ios");
+        assert_eq!(normalize_platform(Some("")), "ios");
+        assert_eq!(normalize_platform(Some("ios")), "ios");
+        assert_eq!(normalize_platform(Some("harmony")), "harmony");
+        // 认不出的值也按老客户端处理，避免把未知平台推给错误通道。
+        assert_eq!(normalize_platform(Some("android")), "ios");
+    }
+
+    /// 部署环境里项目 ID / 服务账号文件缺一个，鸿蒙推送必须是关的。
+    #[test]
+    fn hms_config_from_env_is_off_when_missing() {
+        std::env::remove_var("HMS_PROJECT_ID");
+        std::env::remove_var("HMS_SERVICE_ACCOUNT_FILE");
+        assert!(HmsConfig::from_env().is_err());
+    }
+
+    /// 项目 ID、key_id、sub_account、私钥缺一就判关闭；齐全才装配。
+    #[test]
+    fn hms_config_needs_all_parts() {
+        assert!(HmsConfig::from_parts("", "kid", "sub", TEST_RSA_KEY).is_err());
+        assert!(HmsConfig::from_parts("project", "", "sub", TEST_RSA_KEY).is_err());
+        assert!(HmsConfig::from_parts("project", "kid", "", TEST_RSA_KEY).is_err());
+        assert!(HmsConfig::from_parts("project", "kid", "sub", "not-a-key").is_err());
+        let config = HmsConfig::from_parts("project", "kid", "sub", TEST_RSA_KEY).unwrap();
+        assert_eq!(config.project_id, "project");
+        assert_eq!(config.key_id, "kid");
+        assert_eq!(config.sub_account, "sub");
+    }
+
+    /// 服务账号 JSON 文件能读，sub_account 优先、缺失时用 client_id。
+    #[test]
+    fn hms_service_account_file_is_read() {
+        let dir = std::env::temp_dir().join(format!("dsh-hms-sa-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("private.json");
+        let account = json!({
+            "project_id": "project",
+            "key_id": "kid",
+            "private_key": TEST_RSA_KEY,
+            "sub_account": "sub-1",
+        });
+        std::fs::write(&path, serde_json::to_vec(&account).unwrap()).unwrap();
+        let config = HmsConfig::from_file("project", path.to_str().unwrap()).unwrap();
+        assert_eq!(config.key_id, "kid");
+        assert_eq!(config.sub_account, "sub-1");
+
+        let path2 = dir.join("private-client-id.json");
+        let account2 = json!({
+            "key_id": "kid",
+            "private_key": TEST_RSA_KEY,
+            "client_id": "client-1",
+        });
+        std::fs::write(&path2, serde_json::to_vec(&account2).unwrap()).unwrap();
+        let config2 = HmsConfig::from_file("project", path2.to_str().unwrap()).unwrap();
+        assert_eq!(config2.sub_account, "client-1");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// JWT 头是 PS256 / JWT / kid；声明是 aud / iss / iat / exp，签名可被公钥验过。
+    #[test]
+    fn hms_jwt_header_claims_and_ps256_signature() {
+        let client = HmsClient::new(
+            HmsConfig::from_parts("project", "kid-1", "sub-1", TEST_RSA_KEY).unwrap(),
+        );
+        let jwt = client.access_token().unwrap();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let decode = |part: &str| -> Value {
+            use base64::Engine as _;
+            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(part)
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let header = decode(parts[0]);
+        assert_eq!(header["alg"], "PS256");
+        assert_eq!(header["typ"], "JWT");
+        assert_eq!(header["kid"], "kid-1");
+        let claims = decode(parts[1]);
+        assert_eq!(claims["aud"], HMS_JWT_AUD);
+        assert_eq!(claims["iss"], "sub-1");
+        assert_eq!(claims["exp"].as_u64().unwrap() - claims["iat"].as_u64().unwrap(), 3600);
+
+        use base64::Engine as _;
+        let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(parts[2])
+            .unwrap();
+        let input = format!("{}.{}", parts[0], parts[1]);
+        let verifier = ring::signature::UnparsedPublicKey::new(
+            &ring::signature::RSA_PSS_2048_8192_SHA256,
+            client.config.key.public().as_ref(),
+        );
+        verifier.verify(input.as_bytes(), &signature).unwrap();
+    }
+
+    /// JWT 缓存到到期前一分钟；过期后重新签。
+    #[test]
+    fn hms_jwt_is_cached_and_refreshed_before_expiry() {
+        let client = HmsClient::new(
+            HmsConfig::from_parts("project", "kid-1", "sub-1", TEST_RSA_KEY).unwrap(),
+        );
+        let first = client.access_token().unwrap();
+        let second = client.access_token().unwrap();
+        assert_eq!(first, second, "有效期内必须复用同一枚 JWT");
+        {
+            let guard = client.token.lock().unwrap();
+            let remaining = guard.as_ref().unwrap().expires_at - Instant::now();
+            assert!(remaining <= Duration::from_secs(HMS_JWT_LIFETIME - 60));
+            assert!(remaining > Duration::from_secs(3500));
+        }
+        // 手动把缓存做成过期：下一次必须重新签。
+        *client.token.lock().unwrap() = Some(HmsToken {
+            value: "stale".into(),
+            expires_at: Instant::now() - Duration::from_secs(1),
+        });
+        assert_eq!(client.cached_token(), None);
+        let refreshed = client.access_token().unwrap();
+        assert_ne!(refreshed, "stale");
+        assert_eq!(refreshed.split('.').count(), 3);
+    }
+
+    /// V3 的路径、必填字段与入口数据形状。
+    #[test]
+    fn hms_v3_uses_project_path_and_v3_payload_shape() {
+        assert_eq!(
+            hms_send_url("project-1"),
+            "https://push-api.cloud.huawei.com/v3/project-1/messages:send"
+        );
+        let payload = build_hms_message("tok-1", "phone-1", "完成", "任务结束", "sess-9");
+        // V1 的 message / validate_only 形状不能残留。
+        assert!(payload.get("message").is_none());
+        assert!(payload.get("validate_only").is_none());
+        assert_eq!(payload["payload"]["notification"]["category"], "WORK");
+        assert_eq!(payload["payload"]["notification"]["title"], "完成");
+        assert_eq!(payload["payload"]["notification"]["body"], "任务结束");
+        assert_eq!(payload["payload"]["notification"]["clickAction"]["actionType"], 0);
+        let data = payload["payload"]["notification"]["clickAction"]["data"]
+            .as_object()
+            .expect("clickAction.data 必须是对象");
+        assert_eq!(data.len(), 1, "只留 dsh_entry 一格");
+        let entry: Value = serde_json::from_str(data["dsh_entry"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            entry,
+            json!({
+                "to": "recent",
+                "device": "phone-1",
+                "session": "sess-9",
+                "title": "完成",
+            })
+        );
+        assert_eq!(payload["target"]["token"], json!(["tok-1"]));
+        assert_eq!(payload["pushOptions"]["testMessage"], false);
+    }
+
+    /// 只有明确的令牌失效才摘；鉴权、权益、参数类错误不能把有效令牌删掉。
+    #[test]
+    fn hms_permanent_token_errors_invalidate_only_that_token() {
+        let rejected = |body: Value| hms_rejected(200, &body, "tok-1");
+        // V3 的 80100001 是「请求参数部分错误」，不是令牌失效。
+        assert!(!rejected(json!({ "code": "80100001" })).invalid_token);
+        assert!(rejected(json!({ "code": "80300007", "msg": "All the tokens are invalid." })).invalid_token);
+        assert!(rejected(json!({
+            "code": "80100000",
+            "msg": "{\"illegalTokens\":{\"tokenFormatError\":[\"tok-1\"]},\"success\":0,\"failure\":1}",
+        }))
+        .invalid_token);
+        assert!(!rejected(json!({
+            "code": "80100000",
+            "msg": "{\"illegalTokens\":{\"tokenFormatError\":[\"other-token\"]},\"success\":1,\"failure\":1}",
+        }))
+        .invalid_token);
+        // 推送权益 / 项目不匹配是配置问题，令牌本身不一定坏了。
+        assert!(!rejected(json!({ "code": "80300007", "msg": "noPushTypeRight" })).invalid_token);
+        assert!(!rejected(json!({ "code": "80100004" })).invalid_token);
+    }
+
+    /// 限流 / 5xx 值得重试；鉴权与参数错误重试多少次都一样。
+    #[test]
+    fn hms_auth_and_parameter_errors_are_not_retried_forever() {
+        assert!(hms_rejected(429, &json!({}), "t").retryable);
+        assert!(hms_rejected(503, &json!({}), "t").retryable);
+        assert!(!hms_rejected(401, &json!({ "code": "80200001" }), "t").retryable);
+        assert!(!hms_rejected(400, &json!({ "code": "80600003" }), "t").retryable);
+    }
+
+    /// 失效的鸿蒙令牌要真的从表里摘掉，不能只记一条日志。
+    #[tokio::test]
+    async fn invalid_hms_token_is_removed_from_the_device_table() {
+        let dir = std::env::temp_dir()
+            .join(format!("dsh-directory-hms-{}", uuid::Uuid::new_v4()));
+        let token_path = dir.join("tokens.jsonl");
+        let push_path = dir.join("push.jsonl");
+        let state = AppState::open(
+            crate::state::Limits::from_env(),
+            &token_path,
+            Some(&push_path),
+        )
+        .unwrap();
+        {
+            let mut inner = state.inner.write().await;
+            inner
+                .upsert_push_token(
+                    "inst",
+                    "phone",
+                    PushEntry {
+                        token: "tok".into(),
+                        platform: "harmony".into(),
+                        env: "production".into(),
+                        updated_at: 1,
+                        notification_preferences: json!({}),
+                    },
+                    &state.limits,
+                )
+                .unwrap();
+        }
+        // 换了一枚令牌：旧结论不能误删新记录。
+        forget_token(&state, "inst", "phone", "stale").await;
+        assert_eq!(state.inner.read().await.push_tokens.len(), 1);
+        forget_token(&state, "inst", "phone", "tok").await;
+        assert!(state.inner.read().await.push_tokens.is_empty());
+        drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
