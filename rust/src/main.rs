@@ -1,3 +1,4 @@
+// 本次改动：定时清理按 IP 连接限流的过期计数桶。
 //! 总控入口：加载持久令牌，启动只在内存保留在线地址的目录服务，并挂上离线推送。
 //!
 //! 两件事：设备（插件宿主）用长连接把可用地址报上来；APP 用长连接查 / 订阅这些地址。
@@ -51,6 +52,7 @@ async fn main() {
                 tick.tick().await;
                 let mut guard = sweep_state.inner.write().await;
                 guard.sweep_reg_fails(&sweep_state.limits, std::time::Instant::now());
+                guard.sweep_conn_rates(&sweep_state.limits, std::time::Instant::now());
                 guard.sweep_push_buckets(std::time::Duration::from_secs(600));
             }
         });

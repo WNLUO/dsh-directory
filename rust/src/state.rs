@@ -1,3 +1,4 @@
+// 本次改动：按 IP 限制设备握手频率，超额封禁一段时间，阈值可环境变量覆盖。
 // 本次改动：推送登记按实例限额、令牌桶前置与落盘移出写锁，并新增按设备撤销登记的入口。
 // 本次改动：读写令牌拆分、令牌过期与轮换、来源 IP 改取可信头、出站通道有界、实例号校验。
 //! 目录状态与注册鉴权：有效令牌重连不占新注册配额，静默死链按单调期限回收。
@@ -90,6 +91,10 @@ pub struct Limits {
     /// 额度用尽后，该 IP 每 `reg_fail_refill_secs` 秒才恢复一次尝试机会。
     pub reg_fail_burst: f64,
     pub reg_fail_refill_secs: f64,
+    /// 单个来源 IP 在一个窗口内允许的连接尝试（握手）次数，超过就封禁。
+    pub conn_rate_per_min: usize,
+    pub conn_rate_window_secs: usize,
+    pub conn_rate_ban_secs: usize,
 }
 
 impl Limits {
@@ -121,6 +126,9 @@ impl Limits {
             reg_burst: f64v("REG_RATE_BURST", 1000.0),
             reg_fail_burst: f64v("REG_FAIL_BURST", 5.0),
             reg_fail_refill_secs: f64v("REG_FAIL_REFILL_SECS", 300.0),
+            conn_rate_per_min: usizev("CONN_RATE_PER_MIN", 10),
+            conn_rate_window_secs: usizev("CONN_RATE_WINDOW_SECS", 60),
+            conn_rate_ban_secs: usizev("CONN_RATE_BAN_SECS", 300),
         }
     }
 }
@@ -162,6 +170,52 @@ fn refill_per_sec(limits: &Limits) -> f64 {
         1.0 / limits.reg_fail_refill_secs
     } else {
         0.0
+    }
+}
+
+/// 单个来源 IP 的握手计数：固定窗口内超额就封禁一段时间，封禁期内的请求只回 429，
+/// 既不重新计数也不续封，到点自动恢复。
+struct ConnRateEntry {
+    last_seen: Instant,
+    window_start: Instant,
+    attempts: usize,
+    banned_until: Option<Instant>,
+}
+
+impl ConnRateEntry {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_seen: now,
+            window_start: now,
+            attempts: 0,
+            banned_until: None,
+        }
+    }
+
+    /// 记一次连接尝试；返回 true 表示这次应直接回 429。
+    fn take(&mut self, limits: &Limits, now: Instant) -> bool {
+        self.last_seen = now;
+        let ban = Duration::from_secs(limits.conn_rate_ban_secs.max(1) as u64);
+        if let Some(until) = self.banned_until {
+            if now < until {
+                return true;
+            }
+            self.banned_until = None;
+            self.window_start = now;
+            self.attempts = 0;
+        }
+        let window = Duration::from_secs(limits.conn_rate_window_secs.max(1) as u64);
+        if now.saturating_duration_since(self.window_start) >= window {
+            self.window_start = now;
+            self.attempts = 0;
+        }
+        self.attempts += 1;
+        if self.attempts > limits.conn_rate_per_min.max(1) {
+            self.banned_until = Some(now + ban);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -238,6 +292,8 @@ pub struct Inner {
     pub diagnose_waiters: HashMap<String, DiagnoseWaiter>,
     /// 每个来源 IP 当前的连接数。
     pub ip_conns: HashMap<String, u32>,
+    /// 每个来源 IP 的握手频率计数与封禁截止。
+    conn_rate: HashMap<String, ConnRateEntry>,
     pub next_conn: u64,
     pub next_watcher: u64,
     reg_bucket: RateBucket,
@@ -259,6 +315,7 @@ impl Inner {
             watchers: HashMap::new(),
             diagnose_waiters: HashMap::new(),
             ip_conns: HashMap::new(),
+            conn_rate: HashMap::new(),
             next_conn: 0,
             next_watcher: 0,
             reg_bucket: RateBucket::new(burst),
@@ -681,6 +738,29 @@ impl Inner {
             .retain(|_, bucket| now.duration_since(bucket.last) < keep_idle);
     }
 
+    /// 记一次该 IP 的连接尝试；true 表示握手前应直接回 429。
+    /// 没有真实 IP 的本地直连不计数，避免误伤开发调试。
+    pub fn take_conn_rate(&mut self, ip: &str, limits: &Limits, now: Instant) -> bool {
+        if ip == "unknown" {
+            return false;
+        }
+        self.conn_rate
+            .entry(ip.to_owned())
+            .or_insert_with(|| ConnRateEntry::new(now))
+            .take(limits, now)
+    }
+
+    /// 定期清理长期没有握手的频率桶，避免轮换 IP 撑大内存。
+    pub fn sweep_conn_rates(&mut self, limits: &Limits, now: Instant) {
+        let keep_idle = Duration::from_secs(
+            limits.conn_rate_window_secs.max(1) as u64
+                + limits.conn_rate_ban_secs.max(1) as u64
+                + 600,
+        );
+        self.conn_rate
+            .retain(|_, entry| now.saturating_duration_since(entry.last_seen) < keep_idle);
+    }
+
     /// 收下一次设备注册：校验令牌 → 新身份限速 → 容量与持久化 → 发布在线记录。
     pub fn register(
         &mut self,
@@ -901,6 +981,15 @@ pub async fn ip_release(state: &AppState, ip: &str) {
 pub async fn reg_fail_throttled(state: &AppState, ip: &str) -> bool {
     let g = state.inner.read().await;
     g.reg_fail_throttled(ip, &state.limits, Instant::now())
+}
+
+/// 握手前记一次该 IP 的连接尝试；true 表示这次请求应回 429，不升级不注册。
+pub async fn conn_rate_take(state: &AppState, ip: &str) -> bool {
+    if ip == "unknown" {
+        return false;
+    }
+    let mut g = state.inner.write().await;
+    g.take_conn_rate(ip, &state.limits, Instant::now())
 }
 
 /// 记一次未授权注册失败，扣该 IP 一次额度。

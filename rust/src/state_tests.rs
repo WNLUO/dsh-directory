@@ -1,3 +1,4 @@
+// 本次改动：补按 IP 连接限流的窗口、封禁、IP 隔离与 unknown 放行测试。
 // 本次改动：出站通道构造改有界，实例号改用合法十六进制。
 // 本次改动：构造 PushEntry 改用空对象，偏好字段不再是 Option。
 //! 新身份限速、死链期限、阻塞写端回收及持久令牌恢复的行为验证。
@@ -14,6 +15,9 @@ fn limits(max_devices: usize, reg_per_sec: f64, reg_burst: f64, max_tokens: usiz
         reg_burst,
         reg_fail_burst: 5.0,
         reg_fail_refill_secs: 300.0,
+        conn_rate_per_min: 10,
+        conn_rate_window_secs: 60,
+        conn_rate_ban_secs: 300,
     }
 }
 
@@ -627,4 +631,99 @@ async fn push_token_table_evicts_least_recently_updated() {
         .unwrap();
     assert_eq!(inner.push_tokens.len(), 1);
     assert!(inner.push_tokens.contains_key(&("aaaaaaaa".into(), "phone-2".into())));
+}
+
+#[test]
+fn conn_rate_rejects_eleventh_attempt_within_window() {
+    let l = limits(100, 1000.0, 1000.0, 1000);
+    let mut inner = Inner::new(1000.0);
+    let t0 = Instant::now();
+    for i in 0..10 {
+        assert!(
+            !inner.take_conn_rate("1.2.3.4", &l, t0 + Duration::from_secs(i)),
+            "第 {} 次握手应放行",
+            i + 1
+        );
+    }
+    assert!(
+        inner.take_conn_rate("1.2.3.4", &l, t0 + Duration::from_secs(10)),
+        "同一分钟第 11 次应被拒"
+    );
+}
+
+#[test]
+fn conn_rate_stays_banned_then_recovers() {
+    let l = limits(100, 1000.0, 1000.0, 1000);
+    let mut inner = Inner::new(1000.0);
+    let t0 = Instant::now();
+    for _ in 0..10 {
+        assert!(!inner.take_conn_rate("1.2.3.4", &l, t0));
+    }
+    let banned_at = t0 + Duration::from_secs(10);
+    assert!(inner.take_conn_rate("1.2.3.4", &l, banned_at));
+    assert!(
+        inner.take_conn_rate("1.2.3.4", &l, banned_at + Duration::from_secs(299)),
+        "封禁期内继续拒绝"
+    );
+    assert!(
+        !inner.take_conn_rate("1.2.3.4", &l, banned_at + Duration::from_secs(300)),
+        "5 分钟后应恢复"
+    );
+}
+
+#[test]
+fn conn_rate_window_resets_without_ban() {
+    let l = limits(100, 1000.0, 1000.0, 1000);
+    let mut inner = Inner::new(1000.0);
+    let t0 = Instant::now();
+    for _ in 0..10 {
+        assert!(!inner.take_conn_rate("2.3.4.5", &l, t0));
+    }
+    for i in 0..10 {
+        assert!(!inner.take_conn_rate("2.3.4.5", &l, t0 + Duration::from_secs(60 + i)));
+    }
+    assert!(inner.take_conn_rate("2.3.4.5", &l, t0 + Duration::from_secs(70)));
+}
+
+#[test]
+fn conn_rate_buckets_are_per_ip() {
+    let l = limits(100, 1000.0, 1000.0, 1000);
+    let mut inner = Inner::new(1000.0);
+    let t0 = Instant::now();
+    for _ in 0..11 {
+        let _ = inner.take_conn_rate("9.9.9.9", &l, t0);
+    }
+    assert!(inner.take_conn_rate("9.9.9.9", &l, t0));
+    assert!(
+        !inner.take_conn_rate("8.8.8.8", &l, t0),
+        "别的 IP 不共用这份额度"
+    );
+}
+
+#[test]
+fn conn_rate_allows_unknown_ip() {
+    let l = limits(100, 1000.0, 1000.0, 1000);
+    let mut inner = Inner::new(1000.0);
+    let t0 = Instant::now();
+    for i in 0..30 {
+        assert!(
+            !inner.take_conn_rate("unknown", &l, t0 + Duration::from_secs(i)),
+            "取不到真实 IP 不应误伤"
+        );
+    }
+    assert!(inner.conn_rate.is_empty(), "unknown 不建计数桶");
+}
+
+#[test]
+fn idle_conn_rate_buckets_are_swept() {
+    let l = limits(100, 1000.0, 1000.0, 1000);
+    let mut inner = Inner::new(1000.0);
+    let t0 = Instant::now();
+    inner.take_conn_rate("7.7.7.7", &l, t0);
+    assert_eq!(inner.conn_rate.len(), 1);
+    let much_later = t0 + Duration::from_secs(
+        (l.conn_rate_window_secs + l.conn_rate_ban_secs + 601) as u64,
+    );
+    inner.sweep_conn_rates(&l, much_later);
+    assert!(inner.conn_rate.is_empty(), "长期无活动的频率桶应被清理");
 }

@@ -1,3 +1,4 @@
+// 本次改动：握手前按 IP 限制连接频率，超限直接回 429，不进入注册流程。
 // 本次改动：升级前校验实例号与帧上限，出站改有界队列，注册收读写令牌并顶掉旧连接。
 //! 设备侧长连接：注册令牌持久成功后才回执并发布在线地址。 入站静默超时回收且不等待阻塞写端。
 //! 被容量淘汰的设备由这里补广播离线，订阅方不会停在旧地址。
@@ -21,9 +22,10 @@ use serde::Deserialize;
 
 use crate::model::{DeviceIn, DeviceOut, MAX_PAYLOAD_BYTES, MAX_WS_MESSAGE_BYTES};
 use crate::state::{
-    broadcast_offline, broadcast_update, client_ip, ip_acquire, ip_has_room, ip_release, now_secs,
-    record_reg_fail, reg_fail_throttled, valid_instance_id, AppState, RegisterOutcome, Tx,
-    receive_ws, stop_writer, WS_IDLE_TIMEOUT, WS_PING_INTERVAL, WS_TX_CAPACITY,
+    broadcast_offline, broadcast_update, client_ip, conn_rate_take, ip_acquire, ip_has_room,
+    ip_release, now_secs, record_reg_fail, reg_fail_throttled, valid_instance_id, AppState,
+    RegisterOutcome, Tx, receive_ws, stop_writer, WS_IDLE_TIMEOUT, WS_PING_INTERVAL,
+    WS_TX_CAPACITY,
 };
 
 #[derive(Debug, Deserialize)]
@@ -42,6 +44,10 @@ pub async fn handler(
     Query(query): Query<DeviceQuery>,
 ) -> Response {
     let ip = client_ip(&headers);
+    // 按 IP 限制握手频率：一分钟超过阈值就封五分钟，升级前直接 429，不进注册。
+    if conn_rate_take(&state, &ip).await {
+        return (StatusCode::TOO_MANY_REQUESTS, "too many connections from this IP").into_response();
+    }
     // 未授权注册刷太多次的 IP 先在握手阶段挡掉，省得每次都建连接再断。
     if reg_fail_throttled(&state, &ip).await {
         return (StatusCode::TOO_MANY_REQUESTS, "too many failed registrations").into_response();
