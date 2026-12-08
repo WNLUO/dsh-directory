@@ -205,6 +205,9 @@ APP  → 总控   { "type": "ask" }
   容器部署须给该路径挂持久卷。
 - 入口：宝塔站点伪静态里加一段反代，把 `https://ai-hub.wnluo.com/findme/` 转到本机后端，
   支持 WebSocket。片段见 `deploy/nginx-location.conf`，systemd 单元见 `deploy/dsh-directory.service`。
+- 来源地址：站点前面有本机 WAF/CDN 时，nginx 看到的对端是 WAF 而不是用户，必须同时装上
+  `deploy/nginx-client-ip.conf` 那组 http 级 map。少了它，总控会把全站连接都记成同一个来源
+  IP，每 IP 并发上限（默认 50）变成全站共用一个池子，正常用户成片收到 429。
 
 更新流程：本机 `cargo build --release` 或把源码传上去在服务器上编，替换 `/opt/dsh-directory/dsh-directory`，
 再 `systemctl restart dsh-directory`。首次更新服务单元需执行 `systemctl daemon-reload`。改了 nginx
