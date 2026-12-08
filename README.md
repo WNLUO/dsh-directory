@@ -2,13 +2,13 @@
 # dsh-directory
 
 公用中转的**总控 / 地址目录**：知道「哪台设备现在挂在哪、能用哪些地址连它」，并代替所有中转
-给手机发苹果离线通知。
+给手机发离线通知。
 
 - 设备（插件宿主）用长连接把当前所有可用地址报到总控；
 - APP 用长连接向总控查 / 订阅这些地址；
 - 地址没变化时**一个字都不推**，链路保持静默；
 - 在线地址与订阅只放内存；设备令牌独立落盘，重启后继续使用原令牌查询新上报的地址；
-- 苹果离线推送（APNs）也只在这里配一把密钥：APP 把推送令牌报上来，插件请求发通知。
+- 离线推送（APNs / 鸿蒙 Push Kit）也只在这里配凭据：APP 把推送令牌报上来，插件请求发通知。
 
 这是本项目的后端。以后要做的管理前端放在同一目录的另一个子文件夹里（例如 `web/`），
 和后端分开。
@@ -44,6 +44,8 @@ cargo run --release
 | `APNS_KEY_ID` | `.p8` 对应的 Key ID（苹果后台 10 位） | 空 |
 | `APNS_TEAM_ID` | 团队 ID（Membership 页面 10 位） | 空 |
 | `APNS_TOPIC` | App 的 bundle id，即推送的 topic | `com.dsh.mobile` |
+| `HMS_PROJECT_ID` | 鸿蒙 AGC 项目 ID，V3 发送路径用 | 空 |
+| `HMS_SERVICE_ACCOUNT_FILE` | AGC 下载的服务账号 JSON 路径（支持 `~/`）；与 `HMS_PROJECT_ID` 缺一就是鸿蒙推送关闭 | 空 |
 | `MAX_CONNS_PER_IP` | 单来源 IP 的并发连接上限 | `50` |
 | `REG_RATE_PER_SEC` | 全局新注册速率（每秒） | `500` |
 | `REG_RATE_BURST` | 全局注册突发上限 | `1000` |
@@ -134,27 +136,33 @@ APP  → 总控   { "type": "ask" }
 - 设备不在总控上这件事本身就是结论：插件没跑、DSH 没开、电脑没出网，或用户关掉了自动上报。
   这个判断只在这里成立 —— 手机连不上插件，但插件在总控上活着，说明问题在地址 / 中转 / 防火墙那一侧。
 
-## 苹果离线推送
+## 离线推送（APNs / 鸿蒙）
 
-推送只在这一层做：中转（含自建中转）既不用配苹果密钥，也不用管令牌。两个入口，都用设备那枚
+推送只在这一层做：中转（含自建中转）既不用配推送凭据，也不用管令牌。两个入口，都用设备那枚
 实例令牌鉴权（`Authorization: Bearer <token>` + `X-Dsh-Instance`，与查地址同一枚）：
 
 | 入口 | 谁打 | 正文 |
 | --- | --- | --- |
-| `POST /push/token` | APP | `{deviceId, token, platform?, env?}`：这台手机在这台电脑上的 APNs 令牌 |
+| `POST /push/token` | APP | `{deviceId, token, platform?, env?}`：这台手机在这台电脑上的推送令牌；`platform` 为 `ios`（缺省）或 `harmony` |
 | `POST /push/send` | 插件 | `{title, body?, sessionId?, category?, interaction?}`：一条要发的通知 |
 
 - 令牌按 `(instanceId, deviceId)` 存一份，**不随设备断线删除**；同一台电脑可以有多台手机。
 - `POST /push/send` 推给该实例登记过的**全部**手机，触发点仍是宿主（任务收尾、审批 / 提问卡）。
   响应只说「收到几条目标」，真正的发送在后台跑；每实例限一分钟 60 条、突发 20 条。
-- 载荷与中转时代一致：`aps.alert` + `sound`，`category` 决定通知栏按钮，`interaction` 原样进
+- 平台分派：`ios` 走 APNs，`harmony` 走华为 Push Kit **V3**（`v3/{projectId}/messages:send`）；
+  标题 / 正文 / 会话来自同一份内容。
+- APNs 载荷与中转时代一致：`aps.alert` + `sound`，`category` 决定通知栏按钮，`interaction` 原样进
   顶层 `dshInteraction`。超 3800 字节先丢交互数据、再丢类别、最后截正文。
 - 环境：`env` 缺省按生产记。真发时苹果回 `BadDeviceToken` 就换另一个端点（沙盒 / 生产）再试一次，
   成功就改记这台设备的环境——开发者拿手机自测不用手工切。`410 Unregistered` 直接摘掉令牌。
-- 推送令牌与设备令牌一样落盘，重启后继续用；苹果说令牌失效时才删。
+- 鸿蒙用服务账号私钥签 PS256 JWT 作 Bearer，打 V3 接口；入口信息放在
+  `payload.notification.clickAction.data.dsh_entry`（JSON 串，含
+  `{to, device, session, title}`），点通知进对应会话。华为确认令牌失效时摘登记。
+- 推送令牌与设备令牌一样落盘，重启后继续用；推送服务说令牌失效时才删。
 
-**这把密钥是全项目唯一的苹果凭据**：`.p8` 不过期、能推该团队全部 App，别提交进仓库，放
-`dsh-directory.env` 或服务器上的一个 600 文件里。
+**苹果这把密钥是全项目唯一的苹果凭据**：`.p8` 不过期、能推该团队全部 App，别提交进仓库，放
+`dsh-directory.env` 或服务器上的一个 600 文件里。鸿蒙的服务账号 JSON 同样只放服务器本地，
+权限 600，路径写进 `HMS_SERVICE_ACCOUNT_FILE`。
 
 ## 防滥用与容量
 

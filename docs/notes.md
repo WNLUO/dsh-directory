@@ -101,3 +101,27 @@
   topic 配到每一台就行，不需要各申请一把。每台各自保存推送令牌（谁接到手机上报就存谁那儿），
   互不影响。苹果对同一团队的有效钥匙数量有限制，所以别随手重建：真丢了就在后台新建一把、
   撤掉旧的，然后只换服务器上的配置；本地留一份 `.p8` 的备份，换机器 / 迁移时靠它。
+
+## 鸿蒙离线推送（2026-12-08，V3 / NEXT）
+
+- APP 登记时带 `platform`（`ios` / `harmony`，缺省按 `ios`）。发送按平台分派：`ios` 走 APNs，
+  `harmony` 走华为 Push Kit V3；不使用 V1 / V2。
+- 配置：`HMS_PROJECT_ID` 与 `HMS_SERVICE_ACCOUNT_FILE`，缺任何一样只关鸿蒙推送，APNs 与地址
+  目录照常。服务账号文件从 AGC「用户与访问 → API 密钥 → Connect API → 服务账号」创建并下载，
+  取项目级凭据；文件含 `project_id`、`key_id`、`private_key`、`sub_account`。放服务器
+  `/opt/dsh-directory/` 下、权限 600，环境文件里写绝对路径。
+- 鉴权：用 `private_key` 签 **PS256** JWT，Header 为
+  `{"alg":"PS256","typ":"JWT","kid": key_id}`，Claims 为
+  `{"aud":"https://oauth-login.cloud.huawei.com/oauth2/v3/token","iss": sub_account,"iat": now,"exp": now+3600}`。
+  按华为官方文档，服务账号 JWT **本身就是 Bearer 凭据**，直接放
+  `Authorization: Bearer <jwt>`，不再换 OAuth access token；进程内缓存到到期前一分钟。
+- 发送：`POST https://push-api.cloud.huawei.com/v3/{projectId}/messages:send`，请求头
+  `push-type: 0`。V3 请求体是 `{payload: {notification}, target: {token: [...]}, pushOptions}`；
+  通知必填 `category`（这里用 `WORK`）和 `clickAction`。客户端 `EntryLinkStore` 只认
+  `dsh_entry`，所以入口数据放 `notification.clickAction.data.dsh_entry`，值是
+  `{"to":"recent","device":...,"session":...,"title":...}` 的 JSON 串。
+- 响应：`80000000` 才算成功；令牌确认失效（`80300007`，或 `80100000` 的 `tokenFormatError`
+  里包含这一枚）才摘登记，权益 / 项目 / 参数类错误不摘。V3 的 `80100001` 是请求参数错误，
+  不能当令牌失效。
+- AGC 还要开通 `WORK` 通知自分类权益；`push-type: 0` 的通知没有对应权益会报
+  `noPushTypeRight`。

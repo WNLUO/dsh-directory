@@ -19,6 +19,8 @@ uuid = { version = "1", features = ["v4"] }
 # 离线推送：APNs 只收 HTTP/2（`http2` 必须显式打开），签名用 ES256。
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "charset"] }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8"] }
+# 鸿蒙服务账号 JWT 用 PS256（RSASSA-PSS + SHA-256）；ring 已随 rustls 进依赖树。
+ring = "0.17"
 base64 = "0.22"
 
 [profile.release]
