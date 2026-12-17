@@ -1,5 +1,6 @@
 // 本次改动：升级前校验实例号与帧上限，出站改有界队列，鉴权只认读令牌。
 // 本次改动：握手令牌优先走 Authorization 头，查询串只留作老客户端兼容，不再进访问日志。
+// 本次改动：总控下线后查询串令牌兼容移除，握手只认 Authorization 头。
 //! APP 侧长连接（`/ws/app`）。 入站静默超时回收且不等待阻塞写端。
 //!
 //! APP 拿着插件转交的令牌连上来，可以查一次（`query`），也可以订阅（`watch`）——
@@ -28,9 +29,6 @@ use crate::state::{
 #[serde(rename_all = "camelCase")]
 pub struct AppQuery {
     instance_id: String,
-    /// 老客户端把令牌放在查询串里；新客户端走 Authorization 头，这里只作兜底。
-    #[serde(default)]
-    token: Option<String>,
 }
 
 pub async fn handler(
@@ -43,19 +41,17 @@ pub async fn handler(
     if !ip_has_room(&state, &ip).await {
         return (StatusCode::TOO_MANY_REQUESTS, "too many connections").into_response();
     }
-    // 实例号形状不对直接 400；读口只认读令牌，老记录那枚两用令牌仍放行。
+    // 实例号形状不对直接 400；读口只认读令牌。
     if !valid_instance_id(&query.instance_id) {
         return (StatusCode::BAD_REQUEST, "invalid instanceId").into_response();
     }
-    let header_token = bearer(&headers);
-    let token = if header_token.is_empty() {
-        query.token.as_deref().unwrap_or("")
-    } else {
-        header_token.as_str()
-    };
+    let token = bearer(&headers);
+    if token.is_empty() {
+        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+    }
     let authorized = {
         let g = state.inner.read().await;
-        g.verify_read_token(&query.instance_id, token)
+        g.verify_read_token(&query.instance_id, &token)
     };
     if !authorized {
         return (StatusCode::UNAUTHORIZED, "invalid token").into_response();

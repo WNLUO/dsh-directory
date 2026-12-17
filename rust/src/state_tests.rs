@@ -1,6 +1,7 @@
 // 本次改动：补按 IP 连接限流的窗口、封禁、IP 隔离与 unknown 放行测试。
 // 本次改动：出站通道构造改有界，实例号改用合法十六进制。
 // 本次改动：构造 PushEntry 改用空对象，偏好字段不再是 Option。
+// 本次改动：老令牌兼容移除后，鉴权与注册测试改按新令牌形状断言。
 //! 新身份限速、死链期限、阻塞写端回收及持久令牌恢复的行为验证。
 
 use super::*;
@@ -99,6 +100,70 @@ fn re_register_requires_matching_token() {
 }
 
 #[test]
+fn token_ports_reject_legacy_and_expired_entries() {
+    // 总控下线后老记录不能两用，写口与读口都必须拒绝无期限和已过期的令牌。
+    let mut inner = Inner::new(1000.0);
+    inner.tokens.insert("aaaaaaaa".into(), TokenEntry {
+        token: "legacy".into(),
+        read_token: None,
+        last_seen: 0,
+        expires_at: None,
+    });
+    assert!(!inner.verify_write_token("aaaaaaaa", "legacy"));
+    assert!(!inner.verify_read_token("aaaaaaaa", "legacy"));
+
+    let now = now_secs();
+    inner.tokens.insert("bbbbbbbb".into(), TokenEntry {
+        token: "expired-write".into(),
+        read_token: Some("expired-read".into()),
+        last_seen: 0,
+        expires_at: Some(now.saturating_sub(1)),
+    });
+    assert!(!inner.verify_write_token("bbbbbbbb", "expired-write"));
+    assert!(!inner.verify_read_token("bbbbbbbb", "expired-read"));
+
+    inner.tokens.insert("cccccccc".into(), TokenEntry {
+        token: "current-write".into(),
+        read_token: Some("current-read".into()),
+        last_seen: 0,
+        expires_at: Some(now + 3600),
+    });
+    assert!(inner.verify_write_token("cccccccc", "current-write"));
+    assert!(inner.verify_read_token("cccccccc", "current-read"));
+    assert!(!inner.verify_read_token("cccccccc", "current-write"));
+}
+
+#[test]
+fn register_rotates_expired_token_but_rejects_legacy_entry() {
+    // 总控下线后老记录不可续用；只有带期限的写令牌过期才允许设备自行轮换。
+    let l = limits(100, 1000.0, 1000.0, 1000);
+    let mut inner = Inner::new(1000.0);
+    let (first_write, first_read) = registered_tokens(inner.register(
+        "aaaaaaaa", 1, "old".into(), tx(), None, 1000, &l,
+    ));
+    inner.tokens.get_mut("aaaaaaaa").unwrap().expires_at = Some(1000);
+    match inner.register("aaaaaaaa", 2, "new".into(), tx(), Some(&first_write), 1001, &l) {
+        RegisterOutcome::Ok { token, read_token, .. } => {
+            assert_ne!(token, first_write);
+            assert_ne!(read_token, first_read);
+            assert_eq!(inner.tokens["aaaaaaaa"].expires_at, Some(1001 + TOKEN_TTL_SECS));
+        }
+        _ => panic!("expected rotation"),
+    }
+
+    inner.tokens.insert("bbbbbbbb".into(), TokenEntry {
+        token: "legacy-write".into(),
+        read_token: None,
+        last_seen: 0,
+        expires_at: None,
+    });
+    assert!(matches!(
+        inner.register("bbbbbbbb", 3, "p".into(), tx(), Some("legacy-write"), 1001, &l),
+        RegisterOutcome::Unauthorized
+    ));
+}
+
+#[test]
 fn token_map_is_capped() {
     let l = limits(100, 1000.0, 1000.0, 2);
     let mut inner = Inner::new(1000.0);
@@ -114,8 +179,12 @@ fn token_map_is_capped() {
 }
 
 fn registered_token(outcome: RegisterOutcome) -> String {
+    registered_tokens(outcome).0
+}
+
+fn registered_tokens(outcome: RegisterOutcome) -> (String, String) {
     match outcome {
-        RegisterOutcome::Ok { token, .. } => token,
+        RegisterOutcome::Ok { token, read_token, .. } => (token, read_token),
         _ => panic!("expected successful registration"),
     }
 }
@@ -524,7 +593,8 @@ async fn push_tokens_survive_restart() {
     let state = AppState::open(l.clone(), &token_path, Some(&push_path)).unwrap();
     let instance_token = {
         let mut inner = state.inner.write().await;
-        let token = registered_token(inner.register("aaaaaaaa", 1, "addr".into(), tx(), None, 100, &l));
+        // 总控下线后兼容别名已删；写口统一按真实时间校验期限。
+        let token = registered_token(inner.register("aaaaaaaa", 1, "addr".into(), tx(), None, now_secs(), &l));
         inner
             .upsert_push_token("aaaaaaaa", "phone", push_entry("t1", "production", 10), &l)
             .unwrap();
@@ -533,7 +603,7 @@ async fn push_tokens_survive_restart() {
     drop(state);
     let state = AppState::open(l.clone(), &token_path, Some(&push_path)).unwrap();
     let inner = state.inner.read().await;
-    assert!(inner.verify_instance_token("aaaaaaaa", &instance_token));
+    assert!(inner.verify_write_token("aaaaaaaa", &instance_token));
     let targets = inner.push_targets_of("aaaaaaaa", "");
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0].1.token, "t1");

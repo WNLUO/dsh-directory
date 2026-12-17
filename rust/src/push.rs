@@ -2,6 +2,7 @@
 // 本次改动：APP 登记口认读令牌，宿主的撤销与发送口认写令牌。
 // 本次改动：登记入口直接写偏好值，并去掉老插件按 category 猜 pending 的兜底。
 // 本次改动：登记令牌桶前置、落盘移出写锁，新增按设备撤销，APNs 失败按类别记日志。
+// 本次改动：总控下线后推送入口不再认老记录，过期令牌在写口统一拒绝。
 //! 离线推送：总控持 APNs 与鸿蒙 HMS 两套凭据，替所有实例给它们的手机发通知。
 //!
 //! 为什么在这里而不是中转：中转是「一人一台」（还有大量自建），密钥配在那儿等于每台都得配一遍；
@@ -838,7 +839,7 @@ fn reply(status: StatusCode, body: Value) -> Response {
     (status, Json(body)).into_response()
 }
 
-/// APP 的 WebSocket 握手也优先从这里取令牌；查询串只留作老客户端兼容。
+/// APP 的 WebSocket 握手与推送三个入口都从这里取令牌。
 pub(crate) fn bearer(headers: &HeaderMap) -> String {
     headers
         .get(header::AUTHORIZATION)
@@ -859,7 +860,7 @@ fn instance_of(headers: &HeaderMap) -> String {
 }
 
 /// 三个入口共用一把锁，但按用途分开：APP 登记推送令牌是读口，
-/// 宿主请求发通知与撤销某台手机是写口。老记录的那一枚两用令牌两种口都认。
+/// 宿主请求发通知与撤销某台手机是写口。老记录与过期令牌两种口都不认。
 /// 总控本来就不校验「你是不是那台设备」，只校验你拿得出那台设备对应口子的令牌。
 async fn authorized(state: &AppState, headers: &HeaderMap, write: bool) -> Result<String, Response> {
     let instance_id = instance_of(headers);

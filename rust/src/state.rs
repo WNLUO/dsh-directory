@@ -1,6 +1,7 @@
 // 本次改动：按 IP 限制设备握手频率，超额封禁一段时间，阈值可环境变量覆盖。
 // 本次改动：推送登记按实例限额、令牌桶前置与落盘移出写锁，并新增按设备撤销登记的入口。
 // 本次改动：读写令牌拆分、令牌过期与轮换、来源 IP 改取可信头、出站通道有界、实例号校验。
+// 本次改动：总控下线后去掉老令牌兼容，过期令牌在写口拒绝，注册留轮换例外。
 //! 目录状态与注册鉴权：有效令牌重连不占新注册配额，静默死链按单调期限回收。
 //! 容量淘汰把设备踢下线时，让订阅方收到离线而不是停在旧地址。
 //!
@@ -32,7 +33,7 @@ pub type Tx = mpsc::Sender<Message>;
 /// 单条连接最多排队多少条出站消息；满了就不再往里塞，直接关这条连接。
 pub const WS_TX_CAPACITY: usize = 64;
 
-/// 新签发令牌的有效期。老记录没有过期时间，继续按不过期认。
+/// 新签发令牌的有效期；没有期限的老记录直接不认。
 pub const TOKEN_TTL_SECS: u64 = 365 * 24 * 3600;
 
 pub const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
@@ -241,10 +242,10 @@ pub struct DiagnoseWaiter {
 /// 一次注册的处理结果。
 pub enum RegisterOutcome {
     Ok {
-        /// 写令牌。老记录里它同时是读令牌。
+        /// 写令牌。
         token: String,
-        /// 新签发的读令牌；老记录返回 None，回执里不写这一格。
-        read_token: Option<String>,
+        /// 读令牌，始终随写令牌一起签发。
+        read_token: String,
         /// 为腾位置被淘汰掉的旧设备：instanceId 与出站通道（调用方负责关连接并广播离线）。
         evicted: Vec<(String, Tx)>,
         /// 同一 instanceId 上被新连接顶掉的那条旧设备通道（只发 Close，不广播离线）。
@@ -448,25 +449,24 @@ impl Inner {
             .collect()
     }
 
-    /// 写口鉴权（`/ws/device`、`/push/send`，以及设备重连）：认写令牌。
+    /// 写口鉴权（`/push/send`、`/push/token/delete`）：只认未过期的写令牌。
     pub fn verify_write_token(&self, instance_id: &str, token: &str) -> bool {
+        let now = now_secs();
         self.tokens
             .get(instance_id)
+            .filter(|entry| entry.expires_at.is_some() && !entry.expired(now))
             .map(|entry| entry.matches_write(token))
             .unwrap_or(false)
     }
 
-    /// 读口鉴权（`/ws/app`、`/push/token`）：新记录只认读令牌；老记录退回唯一那枚，两用。
+    /// 读口鉴权（`/ws/app`、`/push/token`）：只认未过期的读令牌。
     pub fn verify_read_token(&self, instance_id: &str, token: &str) -> bool {
+        let now = now_secs();
         self.tokens
             .get(instance_id)
+            .filter(|entry| entry.expires_at.is_some() && !entry.expired(now))
             .map(|entry| entry.matches_read(token))
             .unwrap_or(false)
-    }
-
-    /// 兼容旧调用方的只读判据：认写令牌本身。
-    pub fn verify_instance_token(&self, instance_id: &str, token: &str) -> bool {
-        self.verify_write_token(instance_id, token)
     }
 
     /// 解绑：作废这台实例的令牌，连订阅、在线记录、自检等待位一起摘掉。
@@ -777,10 +777,13 @@ impl Inner {
             return RegisterOutcome::InvalidInstanceId;
         }
         // 授权：已登记过令牌的设备，重连/覆盖时必须带上同一枚写令牌；否则当成冒充拒绝。
-        // 老记录那枚令牌两用；新记录过期后凭写令牌轮换出一对新的，不把在线订阅踢掉。
+        // 老记录没有读令牌，直接拒绝；新记录过期后凭写令牌轮换出一对新的，不把在线订阅踢掉。
         let known = self.tokens.contains_key(instance_id);
         let (token, read_token, expires_at, rotate) = if known {
             let entry = self.tokens.get(instance_id).unwrap();
+            let Some(read_token) = entry.read_token.clone() else {
+                return RegisterOutcome::Unauthorized;
+            };
             let matched = provided_token
                 .map(|p| entry.matches_write(p))
                 .unwrap_or(false);
@@ -788,11 +791,11 @@ impl Inner {
                 return RegisterOutcome::Unauthorized;
             }
             if entry.expired(now) {
-                (String::new(), None, Some(now + TOKEN_TTL_SECS), true)
+                (String::new(), String::new(), Some(now + TOKEN_TTL_SECS), true)
             } else {
                 (
                     entry.token.clone(),
-                    entry.read_token.clone(),
+                    read_token,
                     entry.expires_at,
                     false,
                 )
@@ -805,12 +808,12 @@ impl Inner {
             if !self.reg_bucket.try_take(limits.reg_per_sec, limits.reg_burst, Instant::now()) {
                 return RegisterOutcome::RateLimited;
             }
-            (String::new(), None, Some(now + TOKEN_TTL_SECS), true)
+            (String::new(), String::new(), Some(now + TOKEN_TTL_SECS), true)
         };
         let (token, read_token) = if rotate {
             (
                 uuid::Uuid::new_v4().to_string(),
-                Some(uuid::Uuid::new_v4().to_string()),
+                uuid::Uuid::new_v4().to_string(),
             )
         } else {
             (token, read_token)
@@ -833,7 +836,7 @@ impl Inner {
         };
         let entry = TokenEntry {
             token: token.clone(),
-            read_token: read_token.clone(),
+            read_token: Some(read_token.clone()),
             last_seen: now,
             expires_at,
         };

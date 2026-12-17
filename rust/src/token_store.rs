@@ -1,4 +1,5 @@
 // 本次改动：令牌记录带读令牌与过期时间，并支持落盘作废。
+// 本次改动：总控下线后不再兼容老记录，读写令牌各走各的口。
 //! 设备令牌的追加日志：先持久化注册结果，再允许发布在线地址。
 
 use std::{
@@ -12,29 +13,29 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct TokenEntry {
-    /// 写令牌。老记录里它是唯一的一枚，读写两用；新记录里只给设备写与推发送口。
+    /// 写令牌。只给新记录的写口用；老记录没有读令牌，直接不认。
     pub token: String,
-    /// 读令牌。老记录没有这一格，服务端按老形状继续让 `token` 两用。
+    /// 读令牌。老记录没有这一格，读写两用已随总控下线。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_token: Option<String>,
     pub last_seen: u64,
-    /// 过期时间（秒）。老记录没有这一格 = 不过期；新签发的带过期。
+    /// 过期时间（秒）。老记录没有这一格，由鉴权口单独拒绝；新签发的带过期。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
 }
 
 impl TokenEntry {
-    /// 写口鉴权：认写令牌。老记录的那一枚也在这里。
+    /// 写口鉴权：只认新记录的写令牌；老记录直接拒绝。
     pub fn matches_write(&self, token: &str) -> bool {
-        self.token == token
+        self.read_token.is_some() && self.token == token
     }
 
-    /// 读口鉴权：新记录只认读令牌；老记录退回唯一那枚，两用不踢下线。
+    /// 读口鉴权：只认新记录的读令牌，不再回退到写令牌。
     pub fn matches_read(&self, token: &str) -> bool {
-        self.read_token.as_deref().unwrap_or(&self.token) == token
+        self.read_token.as_deref() == Some(token)
     }
 
-    /// 老记录（没有过期时间）永远不算过期。
+    /// 有期限就看期限；没有期限的老记录由鉴权口单独拒绝。
     pub fn expired(&self, now: u64) -> bool {
         self.expires_at.map(|deadline| now >= deadline).unwrap_or(false)
     }

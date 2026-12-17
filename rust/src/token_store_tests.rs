@@ -1,4 +1,5 @@
 // 本次改动：令牌记录构造补读令牌与过期字段，按老形状留空。
+// 本次改动：总控下线后补读写分离与老记录拒绝的断言。
 //! 令牌日志的重启读取、写入失败、压缩和未完成尾记录验证。
 
 use super::*;
@@ -12,10 +13,31 @@ fn path() -> PathBuf {
 fn entry(token: &str, last_seen: u64) -> TokenEntry {
     TokenEntry {
         token: token.into(),
-        read_token: None,
+        read_token: Some(format!("read-{token}")),
         last_seen,
-        expires_at: None,
+        expires_at: Some(last_seen + 1000),
     }
+}
+
+#[test]
+fn token_ports_are_separate_and_legacy_entries_are_rejected() {
+    // 总控下线后老记录不再两用，读写令牌口必须各自独立。
+    let current = entry("write", 100);
+    assert!(current.matches_write("write"));
+    assert!(current.matches_read("read-write"));
+    assert!(!current.matches_read("write"));
+    assert!(!current.expired(1099));
+    assert!(current.expired(1100));
+
+    let legacy = TokenEntry {
+        token: "legacy".into(),
+        read_token: None,
+        last_seen: 100,
+        expires_at: None,
+    };
+    assert!(!legacy.matches_write("legacy"));
+    assert!(!legacy.matches_read("legacy"));
+    assert!(!legacy.expired(u64::MAX), "没有期限的老记录由鉴权口单独拒绝");
 }
 
 #[test]
