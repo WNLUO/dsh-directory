@@ -82,6 +82,10 @@
 - 入口两个，都用设备那枚实例令牌鉴权（`Authorization: Bearer` + `X-Dsh-Instance`）：
   APP 打 `POST /push/token` 报这台手机的 APNs 令牌；插件打 `POST /push/send` 请求发一条。
   插件走 HTTPS 直连总控，不再经隧道帧（`pushRegister` / `pushSend` 两条帧已在中转与插件两侧退役）。
+- `/push/token` 只认**读令牌**，`/push/send` 与 `/push/token/delete` 只认**写令牌**；拿错口子
+  一律 403。读口不放宽到接受写令牌：写令牌能改地址、能发通知，登记推送令牌不该有那个权力。
+  APP 会话里暂时只有写令牌时（老配对、心跳还没把读令牌带上来）等心跳 / 重连补上再报，
+  不要退回写令牌重试。
 - 存储：`(instanceId, deviceId) → {token, platform, env, updatedAt, notificationPreferences}` 追加日志落盘
   （`PUSH_STORE_PATH`，默认 `data/push-tokens.jsonl`，权限 600），重放得到当前表，定期压缩；
   删除也记一条（苹果说令牌失效时），重启后不会把死令牌带回来。`MAX_PUSH_TOKENS` 到线后按最久
@@ -118,11 +122,17 @@
   `Authorization: Bearer <jwt>`，不再换 OAuth access token；进程内缓存到到期前一分钟。
 - 发送：`POST https://push-api.cloud.huawei.com/v3/{projectId}/messages:send`，请求头
   `push-type: 0`。V3 请求体是 `{payload: {notification}, target: {token: [...]}, pushOptions}`；
-  通知必填 `category`（这里用 `WORK`）和 `clickAction`。客户端 `EntryLinkStore` 只认
+  通知必填 `category`（由 `HMS_CATEGORY` 配置，默认 `WORK`）和 `clickAction`。客户端 `EntryLinkStore` 只认
   `dsh_entry`，所以入口数据放 `notification.clickAction.data.dsh_entry`，值是
-  `{"to":"recent","device":...,"session":...,"title":...}` 的 JSON 串。
+  `{"to":"recent","device":...,"session":...}` 的 JSON 串。入口不带标题：App 点开后按会话
+  查本地会话表回填标题（`App.tsx` 的 `routeEntryRecent`），载荷里放一份只占 `data` 的 1024 字节额度。
+- 载荷上限：整条请求（不含 push token）不超过 4096 字节，超了整条拒收（`80300008`）；
+  `clickAction.data` 最大 1024 字节；标题 / 正文在设备侧按 1024 / 3072 字节截断展示。
+  所以标题、正文、整包都在服务端先收敛（`fit_hms_message`），不指望华为替我们截。
 - 响应：`80000000` 才算成功；令牌确认失效（`80300007`，或 `80100000` 的 `tokenFormatError`
   里包含这一枚）才摘登记，权益 / 项目 / 参数类错误不摘。V3 的 `80100001` 是请求参数错误，
   不能当令牌失效。
-- AGC 还要开通 `WORK` 通知自分类权益；`push-type: 0` 的通知没有对应权益会报
-  `noPushTypeRight`。
+- `HMS_CATEGORY` 必须与 AGC「推送服务 → 配置 → 自分类权益」里实际申请并通过的类目逐字
+  一致；对不上（或没申请）时华为把消息归为资讯营销类，受单设备每日 2 / 5 条频控，
+  `push-type: 0` 的通知没有对应权益还会报 `noPushTypeRight`。**本项目 AGC 侧是否已申请
+  `WORK` 尚未确认。**

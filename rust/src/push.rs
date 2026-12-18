@@ -5,6 +5,8 @@
 // 本次改动：登记入口直接写偏好值，并去掉老插件按 category 猜 pending 的兜底。
 // 本次改动：登记令牌桶前置、落盘移出写锁，新增按设备撤销，APNs 失败按类别记日志。
 // 本次改动：总控下线后推送入口不再认老记录，过期令牌在写口统一拒绝。
+// 本次改动：鸿蒙载荷按华为上限收敛（入口不再带标题、截断与整包预算），类目走 HMS_CATEGORY，
+// 失败原因归类进日志。
 //! 离线推送：总控持 APNs 与鸿蒙 HMS 两套凭据，替所有实例给它们的手机发通知。
 //!
 //! 为什么在这里而不是中转：中转是「一人一台」（还有大量自建），密钥配在那儿等于每台都得配一遍；
@@ -96,16 +98,21 @@ fn token_register_allowed(instance_id: &str) -> bool {
     }
 }
 
-/// 按 UTF-8 字符边界截断设备号，别切出半个字。
-fn truncate_device_id(value: &str) -> &str {
-    if value.len() <= MAX_DEVICE_ID_BYTES {
+/// 按 UTF-8 字符边界截到最多 `max` 字节，别切出半个字。
+fn byte_prefix(value: &str, max: usize) -> &str {
+    if value.len() <= max {
         return value;
     }
-    let mut end = MAX_DEVICE_ID_BYTES;
+    let mut end = max;
     while end > 0 && !value.is_char_boundary(end) {
         end -= 1;
     }
     &value[..end]
+}
+
+/// 按 UTF-8 字符边界截断设备号。
+fn truncate_device_id(value: &str) -> &str {
+    byte_prefix(value, MAX_DEVICE_ID_BYTES)
 }
 
 /// APNs 生产 / 沙盒入口。令牌跟环境绑定，打错端点会回 `BadDeviceToken`。
@@ -123,6 +130,27 @@ const HMS_SUCCESS: &str = "80000000";
 /// 服务账号 JWT 有效期一小时；提前一分钟换新的，避免拿着刚好到点的令牌去发。
 const HMS_JWT_LIFETIME: u64 = 3600;
 const HMS_JWT_REFRESH_MARGIN: Duration = Duration::from_secs(60);
+/// 华为 Push Kit V3 的载荷上限（官方文档「使用约束」）：
+/// - 整条请求体（不含 push token）不能超过 4096 字节，超了整条拒收，业务码 `80300008`；
+/// - `clickAction.data` 是 key-value，最大 1024 字节；
+/// - 通知标题 / 正文在设备侧按 1024 / 3072 字节截断展示（HarmonyOS Notification Kit），
+///   先在服务端截好，通知栏显示的内容才和投递内容一致。
+///
+/// 整包预算沿用 APNs 的余量习惯留 3800：JSON 转义和字段名都算在里面。
+/// 依据：
+/// - 整包 4096 / 80300008：https://developer.huawei.com/consumer/cn/doc/harmonyos-references/push-scenariozed-api-intro
+/// - data 1024 字节：https://developer.huawei.com/consumer/cn/doc/harmonyos-references/push-api-service-noti
+/// - 标题 / 正文展示上限：https://developer.huawei.com/consumer/cn/doc/harmonyos-references/js-apis-inner-notification-notificationcontent
+const HMS_PAYLOAD_BUDGET: usize = 3800;
+const HMS_CLICK_DATA_BYTES: usize = 1024;
+const HMS_TITLE_BYTES: usize = 1024;
+const HMS_BODY_BYTES: usize = 3072;
+
+/// AGC 通知自分类类目。必须与 AGC「推送服务 → 配置 → 自分类权益」里实际申请并通过的
+/// `category` **逐字一致**（大写英文单词）；不一致时华为把消息归为资讯营销类，受单设备
+/// 每日 2 / 5 条频控。默认 `WORK`（工作事项提醒）—— 本项目 AGC 侧是否已申请 WORK 尚未确认，
+/// 上线前按实际审核结果用 `HMS_CATEGORY` 覆盖。
+const DEFAULT_HMS_CATEGORY: &str = "WORK";
 /// APNs provider token 苹果认 30 分钟。同一 token 必须复用：每条推送现签一份新 JWT 会被苹果
 /// 判成 provider token 更新太频繁（429 TooManyProviderTokenUpdates）。提前一分钟换。
 const APNS_JWT_LIFETIME: u64 = 1800;
@@ -317,6 +345,9 @@ fn rsa_key_from_pem(pem: &str) -> Result<RsaKeyPair, String> {
 #[derive(Debug)]
 pub struct SendError {
     message: String,
+    /// 失败归类：日志里记 `kind=` 这一格，按它聚合就是各原因的失败计数。
+    /// 不新造存储——现有推送日志里没有失败计数，归类留在已有的失败日志行上。
+    kind: &'static str,
     /// 这条令牌永久失效（苹果说它不认），该从表里摘掉。
     invalid_token: bool,
     /// 410：令牌已经注销，换环境也没用。
@@ -332,6 +363,13 @@ impl std::fmt::Display for SendError {
     }
 }
 
+impl SendError {
+    /// 稳定的失败类别，日志里按 `kind=` 统计。
+    fn kind(&self) -> &'static str {
+        self.kind
+    }
+}
+
 fn rejected(status: u16, body: &str) -> SendError {
     let reason = serde_json::from_str::<Value>(body)
         .ok()
@@ -339,8 +377,26 @@ fn rejected(status: u16, body: &str) -> SendError {
     let unregistered = status == 410;
     let invalid_token = unregistered
         || matches!(reason.as_deref(), Some("BadDeviceToken" | "ExpiredToken"));
+    let kind = if unregistered {
+        "unregistered"
+    } else if invalid_token {
+        "invalid-token"
+    } else if status == 429 {
+        "throttled"
+    } else if status >= 500 {
+        "server"
+    } else if status == 403 {
+        // ExpiredProviderToken / InvalidProviderToken：凭据问题，令牌本身没坏。
+        "auth"
+    } else if status == 413 {
+        // PayloadTooLarge：载荷瘦身没兜住，属于这里要盯的回归。
+        "payload"
+    } else {
+        "rejected"
+    };
     SendError {
         message: format!("apns rejected ({status}): {body}"),
+        kind,
         invalid_token,
         unregistered,
         // 429 与苹果侧的 5xx 都是「等一会儿再来」，下一拍可能就成。
@@ -413,6 +469,7 @@ impl ApnsClient {
                 };
                 SendError {
                     message: format!("apns request failed: {kind}"),
+                    kind: "network",
                     invalid_token: false,
                     unregistered: false,
                     // 连不上 / 超时是最典型的抖动。
@@ -478,6 +535,7 @@ impl HmsClient {
         }
         let token = self.config.sign_jwt(now_secs()).map_err(|message| SendError {
             message,
+            kind: "auth",
             invalid_token: false,
             unregistered: false,
             retryable: false,
@@ -525,6 +583,7 @@ fn network_error(prefix: &str, error: &reqwest::Error) -> SendError {
     };
     SendError {
         message: format!("{prefix} request failed: {kind}"),
+        kind: "network",
         invalid_token: false,
         unregistered: false,
         retryable: true,
@@ -559,8 +618,30 @@ fn hms_rejected(status: u16, body: &Value, token: &str) -> SendError {
             && !msg.contains("appinfoError"),
         _ => false,
     };
+    let kind = if invalid_token {
+        "invalid-token"
+    } else if status == 429 {
+        "throttled"
+    } else if status >= 500 {
+        "server"
+    } else if status == 401 || status == 403 || code.starts_with("802") {
+        // 802xxx：服务账号 JWT / 鉴权失败，换一次凭据或修配置，不是令牌问题。
+        "auth"
+    } else if code == "80300008" {
+        // 请求体超过华为的 4096 字节上限（见 HMS_PAYLOAD_BUDGET 的注释）。
+        "payload"
+    } else if code == "80300007" {
+        // 令牌都在，但应用 / 项目没这个推送权益（noPushTypeRight 等）。
+        "rights"
+    } else if code.starts_with("801") || code.starts_with("806") {
+        // 801xxx：消息结构 / 参数错误；806xxx：推送目标或请求参数错误。
+        "params"
+    } else {
+        "rejected"
+    };
     SendError {
         message: format!("hms rejected ({status}): code={code}"),
+        kind,
         invalid_token,
         unregistered: false,
         retryable: status == 429 || status >= 500,
@@ -570,10 +651,30 @@ fn hms_rejected(status: u16, body: &Value, token: &str) -> SendError {
 /// 全局出口。启动时配置过才有；其余全部路径先问它。
 static APNS_CLIENT: OnceLock<Option<ApnsClient>> = OnceLock::new();
 static HMS_CLIENT: OnceLock<Option<HmsClient>> = OnceLock::new();
+/// 鸿蒙通知类目只在启动时从 `HMS_CATEGORY` 读一次；空 / 缺省用 `DEFAULT_HMS_CATEGORY`。
+static HMS_CATEGORY: OnceLock<String> = OnceLock::new();
+
+/// `HMS_CATEGORY` 的取值规则：非空就原样用（华为要求逐字一致，不做大小写转换），
+/// 缺省 / 空串 / 全空白回默认 `WORK`。
+fn normalize_hms_category(value: Option<&str>) -> String {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) => value.to_string(),
+        None => DEFAULT_HMS_CATEGORY.to_string(),
+    }
+}
+
+fn hms_category() -> &'static str {
+    HMS_CATEGORY
+        .get()
+        .map(String::as_str)
+        .unwrap_or(DEFAULT_HMS_CATEGORY)
+}
 
 /// 装配全局推送出口。配置缺失 / 密钥解析失败都只是打一条日志，**不崩**：
 /// 没配密钥的部署照常提供地址目录。两套配置互相独立，缺一样只关那一路。
 pub fn init_from_env() {
+    let category = normalize_hms_category(std::env::var("HMS_CATEGORY").ok().as_deref());
+    let _ = HMS_CATEGORY.set(category);
     let apns = match ApnsConfig::from_env() {
         Ok(config) => {
             println!("dsh-directory: push enabled, topic={}", config.topic);
@@ -706,30 +807,106 @@ fn hms_send_url(project_id: &str) -> String {
 /// 入口里的 `device` 是**电脑实例号**：客户端把 `dsh_entry` 原样交给 `openChat` 当设备记录 id
 /// （鸿蒙设备记录的主键就是电脑实例号）。填手机自己的安装号会落到一台不存在的设备上，点开
 /// 什么都打不开 —— 与 APNs 载荷顶层那个 `instanceId` 同一口径。
-fn build_hms_message(token: &str, instance_id: &str, title: &str, body: &str, session_id: &str) -> Value {
-    let entry = json!({
-        "to": "recent",
-        "device": instance_id,
-        "session": session_id,
-        "title": title,
-    });
-    let dsh_entry = serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_string());
-    json!({
+///
+/// 载荷按华为上限收敛（`fit_hms_message`）：标题 / 正文先按设备侧展示上限截断，整包再压进
+/// `HMS_PAYLOAD_BUDGET`（4096 字节硬上限内留余量）。
+fn build_hms_message(
+    token: &str,
+    instance_id: &str,
+    title: &str,
+    body: &str,
+    session_id: &str,
+    category: &str,
+) -> Value {
+    let mut message = json!({
         "payload": {
             "notification": {
-                "category": "WORK",
+                "category": category,
                 "title": title,
                 "body": body,
                 "clickAction": {
                     "actionType": 0,
                     // 客户端 EntryLinkStore 只认 `dsh_entry` 这个 JSON 串，其余键不要。
-                    "data": { "dsh_entry": dsh_entry },
+                    "data": hms_entry(instance_id, session_id),
                 }
             }
         },
         "target": { "token": [token] },
         "pushOptions": { "testMessage": false },
-    })
+    });
+    fit_hms_message(&mut message);
+    message
+}
+
+/// 点通知的入口数据。**不放标题**：点开后的标题由 App 按 `session` 查本地会话表回填
+/// （`App.tsx` 的 `routeEntryRecent` 用 `resolveSessionLocation` 取标题，不读载荷里的），
+/// 放一份只会白白占字节。
+///
+/// `clickAction.data` 在华为侧上限 1024 字节。真顶过上限时先丢 `device`（App 能从会话
+/// 反查设备），再丢 `session`（退化成只打开 App 首页）—— 电脑实例号只有 8 / 32 位十六进制，
+/// 正常到不了这一步，这里只是守住上限。
+fn hms_entry(instance_id: &str, session_id: &str) -> Value {
+    let candidates = [
+        json!({ "to": "recent", "device": instance_id, "session": session_id }),
+        // 先舍 device：App 能按 session 反查设备。
+        json!({ "to": "recent", "session": session_id }),
+        // 再舍 session：点开只落到 App。
+        json!({ "to": "recent", "device": instance_id }),
+        json!({ "to": "recent" }),
+    ];
+    for entry in candidates {
+        let data = json!({
+            "dsh_entry": serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_string()),
+        });
+        if payload_size(&data) <= HMS_CLICK_DATA_BYTES {
+            return data;
+        }
+    }
+    json!({ "dsh_entry": "{\"to\":\"recent\"}" })
+}
+
+/// 鸿蒙载荷收敛。两步：
+/// 1. 标题 / 正文按设备侧展示上限截断（1024 / 3072 字节，超出部分系统本来也会截）；
+/// 2. 整包超过华为 4096 字节预算时，先砍正文，再砍标题 —— 正文是细节，标题是「谁在叫你」。
+///
+/// 不丢 `clickAction`：没有点击动作的通知点开只会进首页，入口那条会话就丢了；入口本身只有
+/// 几十字节，这点预算里挤得下。
+fn fit_hms_message(payload: &mut Value) {
+    truncate_hms_text(payload, "title", HMS_TITLE_BYTES);
+    truncate_hms_text(payload, "body", HMS_BODY_BYTES);
+    if payload_size(payload) <= HMS_PAYLOAD_BUDGET {
+        return;
+    }
+    if shrink_hms_text(payload, "body") || payload_size(payload) > HMS_PAYLOAD_BUDGET {
+        shrink_hms_text(payload, "title");
+    }
+}
+
+/// 按字节上限截断 `payload.notification.<field>`，只切在字符边界上。
+fn truncate_hms_text(payload: &mut Value, field: &str, limit: usize) {
+    let text = payload["payload"]["notification"][field]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    let cut = byte_prefix(&text, limit);
+    if cut.len() != text.len() {
+        payload["payload"]["notification"][field] = Value::String(cut.to_string());
+    }
+}
+
+/// 把 `payload.notification.<field>` 反复砍到四分之三，直到整包进预算。已经砍空返回 true。
+fn shrink_hms_text(payload: &mut Value, field: &str) -> bool {
+    loop {
+        let text = payload["payload"]["notification"][field]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        if text.is_empty() || payload_size(payload) <= HMS_PAYLOAD_BUDGET {
+            return text.is_empty();
+        }
+        let keep = byte_prefix(&text, text.len() * 3 / 4).len();
+        payload["payload"]["notification"][field] = Value::String(text[..keep].to_string());
+    }
 }
 
 /// 载荷字节数（APNs 按这份 JSON 计）。
@@ -868,6 +1045,10 @@ fn instance_of(headers: &HeaderMap) -> String {
 /// 三个入口共用一把锁，但按用途分开：APP 登记推送令牌是读口，
 /// 宿主请求发通知与撤销某台手机是写口。老记录与过期令牌两种口都不认。
 /// 总控本来就不校验「你是不是那台设备」，只校验你拿得出那台设备对应口子的令牌。
+///
+/// **读口不收写令牌**（`/push/token` 只有读令牌能过）：写令牌能改设备地址、能发通知，
+/// 不能拿来登记推送令牌。APP 在会话里暂时没有读令牌时（老配对、心跳还没把读令牌带上来），
+/// 正确的做法是等心跳 / 重连补上再报，不要退回写令牌重试 —— 那只会每拍换一个 403。
 async fn authorized(state: &AppState, headers: &HeaderMap, write: bool) -> Result<String, Response> {
     let instance_id = instance_of(headers);
     let token = bearer(headers);
@@ -897,6 +1078,8 @@ async fn authorized(state: &AppState, headers: &HeaderMap, write: bool) -> Resul
 /// `POST /push/token`：APP 拿到系统推送令牌就打这里。正文
 /// `{deviceId, token, platform?, env?, notificationPreferences?}`，`platform` 认 `ios` / `harmony`，
 /// 缺省或认不出按 `ios`（老客户端行为不变）。
+///
+/// 鉴权只用**读令牌**。拿写令牌来的请求一律 403 —— 这是契约不是遗漏，见 `authorized` 的说明。
 async fn token_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1065,7 +1248,14 @@ impl NotificationContent {
     }
 
     fn hms_payload(&self, token: &str) -> Value {
-        build_hms_message(token, &self.instance_id, &self.title, &self.body, &self.session_id)
+        build_hms_message(
+            token,
+            &self.instance_id,
+            &self.title,
+            &self.body,
+            &self.session_id,
+            hms_category(),
+        )
     }
 }
 
@@ -1226,7 +1416,10 @@ async fn dispatch(state: &AppState, content: NotificationContent, targets: Vec<(
                     if error.invalid_token {
                         forget_token(state, instance_id, &device_id, &entry.token).await;
                     }
-                    eprintln!("push: hms send failed instance={instance_id} device={device_id}: {error}");
+                    eprintln!(
+                        "push: hms send failed instance={instance_id} device={device_id} kind={} reason={error}",
+                        error.kind()
+                    );
                 }
             }
             continue;
@@ -1267,7 +1460,10 @@ async fn dispatch(state: &AppState, content: NotificationContent, targets: Vec<(
             if error.invalid_token {
                 forget_token(state, instance_id, &device_id, &entry.token).await;
             }
-            eprintln!("push: send failed instance={instance_id} device={device_id}: {error}");
+            eprintln!(
+                "push: send failed instance={instance_id} device={device_id} kind={} reason={error}",
+                error.kind()
+            );
         }
     }
 }
@@ -1679,7 +1875,7 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
             hms_send_url("project-1"),
             "https://push-api.cloud.huawei.com/v3/project-1/messages:send"
         );
-        let payload = build_hms_message("tok-1", "computer-1", "完成", "任务结束", "sess-9");
+        let payload = build_hms_message("tok-1", "computer-1", "完成", "任务结束", "sess-9", "WORK");
         // V1 的 message / validate_only 形状不能残留。
         assert!(payload.get("message").is_none());
         assert!(payload.get("validate_only").is_none());
@@ -1699,11 +1895,221 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
                 // 入口落回那台电脑：电脑实例号，不是手机自己的安装号。
                 "device": "computer-1",
                 "session": "sess-9",
-                "title": "完成",
             })
         );
         assert_eq!(payload["target"]["token"], json!(["tok-1"]));
         assert_eq!(payload["pushOptions"]["testMessage"], false);
+    }
+
+    /// 华为 Push Kit 的硬上限是整包 4096 字节（不含 token），超了整条拒收。
+    /// 标题 3000 字节：按设备侧展示上限截到 1024，整包仍进预算，且不切坏多字节字符。
+    #[test]
+    fn hms_payload_truncates_long_title() {
+        let payload = build_hms_message(
+            "tok-1",
+            "computer-1",
+            &"标".repeat(1000),
+            "任务结束",
+            "sess-9",
+            "WORK",
+        );
+        assert!(payload_size(&payload) <= HMS_PAYLOAD_BUDGET);
+        let title = payload["payload"]["notification"]["title"].as_str().unwrap();
+        assert!(title.len() <= HMS_TITLE_BYTES, "标题不能超过设备侧 1024 字节上限");
+        assert!(title.chars().all(|c| c == '标'), "截断不能切出半个字符");
+    }
+
+    /// 正文 9000 字节：先按设备侧 3072 字节上限截断；这个长度还在整包预算内。
+    #[test]
+    fn hms_payload_truncates_long_body() {
+        let payload = build_hms_message(
+            "tok-1",
+            "computer-1",
+            "完成",
+            &"工".repeat(3000),
+            "sess-9",
+            "WORK",
+        );
+        assert!(payload_size(&payload) <= HMS_PAYLOAD_BUDGET);
+        let body = payload["payload"]["notification"]["body"].as_str().unwrap();
+        assert!(body.len() <= HMS_BODY_BYTES, "正文不能超过设备侧 3072 字节上限");
+        assert!(body.chars().all(|c| c == '工'), "截断不能切出半个字符");
+    }
+
+    /// 标题 + 正文都顶满各自上限时整包会超过华为的 4096 字节预算：
+    /// 先继续砍正文，直到整条请求进预算。
+    #[test]
+    fn hms_payload_fits_the_4096_byte_budget() {
+        let payload = build_hms_message(
+            "tok-1",
+            "computer-1",
+            &"标".repeat(500),
+            &"工".repeat(2000),
+            "sess-9",
+            "WORK",
+        );
+        assert!(
+            payload_size(&payload) <= HMS_PAYLOAD_BUDGET,
+            "整包 {} 字节，超了华为 4096 字节上限",
+            payload_size(&payload)
+        );
+        let body = payload["payload"]["notification"]["body"].as_str().unwrap();
+        assert!(body.len() < HMS_BODY_BYTES, "整包超预算时正文应继续被砍");
+        assert!(body.chars().all(|c| c == '工'));
+    }
+
+    /// 入口数据受 clickAction.data 的 1024 字节约束：放大到不现实的实例号 / 会话号时
+    /// 按「先丢 device、再丢 session」退化，但始终保住 `to` 与 1024 字节上限。
+    #[test]
+    fn hms_click_data_stays_within_1024_bytes() {
+        let payload = build_hms_message(
+            "tok-1",
+            &"a".repeat(2000),
+            "完成",
+            "done",
+            "sess-9",
+            "WORK",
+        );
+        let data = &payload["payload"]["notification"]["clickAction"]["data"];
+        assert!(
+            serde_json::to_vec(data).unwrap().len() <= HMS_CLICK_DATA_BYTES,
+            "clickAction.data 不能超过华为的 1024 字节上限"
+        );
+        let entry: Value = serde_json::from_str(data["dsh_entry"].as_str().unwrap()).unwrap();
+        assert_eq!(entry["to"], "recent");
+        assert!(entry.get("device").is_none(), "放不下先丢设备，会话里还能反查");
+        assert_eq!(entry["session"], "sess-9");
+
+        let payload = build_hms_message(
+            "tok-1",
+            "computer-1",
+            "完成",
+            "done",
+            &"s".repeat(2000),
+            "WORK",
+        );
+        let data = &payload["payload"]["notification"]["clickAction"]["data"];
+        assert!(serde_json::to_vec(data).unwrap().len() <= HMS_CLICK_DATA_BYTES);
+        let entry: Value = serde_json::from_str(data["dsh_entry"].as_str().unwrap()).unwrap();
+        assert_eq!(entry["to"], "recent");
+        assert_eq!(entry["device"], "computer-1");
+        assert!(entry.get("session").is_none(), "会话也放不下就退化成只打开 App");
+    }
+
+    /// 入口不再依赖标题：客户端点开时按会话 id 查本地会话表回填标题，载荷里放一份
+    /// 只会白占 clickAction.data 的 1024 字节额度。
+    #[test]
+    fn hms_entry_does_not_carry_title() {
+        let title = "超长标题".repeat(400);
+        let payload = build_hms_message("tok-1", "computer-1", &title, "done", "sess-9", "WORK");
+        let data = payload["payload"]["notification"]["clickAction"]["data"]
+            .as_object()
+            .expect("clickAction.data 必须是对象");
+        let raw = data["dsh_entry"].as_str().unwrap();
+        let entry: Value = serde_json::from_str(raw).unwrap();
+        assert!(entry.get("title").is_none(), "入口不许带标题");
+        assert!(!raw.contains("超长标题"), "标题一个字都不该进 clickAction.data");
+        assert_eq!(entry["device"], "computer-1");
+        assert_eq!(entry["session"], "sess-9");
+    }
+
+    /// category 是具名配置：缺省 / 空串回 `WORK`，配了就用配置值（逐字，不做大小写转换）。
+    #[test]
+    fn hms_category_comes_from_config_with_work_default() {
+        assert_eq!(normalize_hms_category(None), DEFAULT_HMS_CATEGORY);
+        assert_eq!(normalize_hms_category(Some("")), DEFAULT_HMS_CATEGORY);
+        assert_eq!(normalize_hms_category(Some("   ")), DEFAULT_HMS_CATEGORY);
+        assert_eq!(normalize_hms_category(Some(" WORK ")), "WORK");
+        // AGC 里申请的是哪个就得填哪个，服务端不改写大小写，填错由配置方负责。
+        assert_eq!(normalize_hms_category(Some("IM")), "IM");
+        assert_eq!(hms_category(), DEFAULT_HMS_CATEGORY, "初始化前按默认 WORK");
+        let payload = build_hms_message("tok-1", "computer-1", "完成", "done", "sess-9", "IM");
+        assert_eq!(payload["payload"]["notification"]["category"], "IM");
+    }
+
+    /// 发送失败按原因归类：日志里 `kind=` 能直接聚合，不新造失败计数存储。
+    #[test]
+    fn send_failures_are_classified() {
+        // APNs：令牌失效 / 未注册 / 限流 / 服务端 / 凭据 / 其它。
+        assert_eq!(rejected(400, &json!({ "reason": "BadDeviceToken" }).to_string()).kind(), "invalid-token");
+        assert_eq!(rejected(410, "not json").kind(), "unregistered");
+        assert_eq!(rejected(429, &json!({ "reason": "TooManyRequests" }).to_string()).kind(), "throttled");
+        assert_eq!(rejected(503, &json!({ "reason": "ServiceUnavailable" }).to_string()).kind(), "server");
+        assert_eq!(rejected(403, &json!({ "reason": "InvalidProviderToken" }).to_string()).kind(), "auth");
+        assert_eq!(rejected(413, &json!({ "reason": "PayloadTooLarge" }).to_string()).kind(), "payload");
+        // HMS：服务账号鉴权 / 令牌失效 / 载荷超限 / 参数 / 权益 / 抖动 / 服务端。
+        assert_eq!(hms_rejected(401, &json!({ "code": "80200001" }), "t").kind(), "auth");
+        assert_eq!(hms_rejected(200, &json!({ "code": "80300007" }), "t").kind(), "invalid-token");
+        assert_eq!(hms_rejected(200, &json!({ "code": "80300008" }), "t").kind(), "payload");
+        assert_eq!(hms_rejected(200, &json!({ "code": "80100001" }), "t").kind(), "params");
+        assert_eq!(
+            hms_rejected(200, &json!({ "code": "80300007", "msg": "noPushTypeRight" }), "t").kind(),
+            "rights"
+        );
+        assert_eq!(hms_rejected(429, &json!({}), "t").kind(), "throttled");
+        assert_eq!(hms_rejected(503, &json!({}), "t").kind(), "server");
+        // 网络超时 / 连不上。
+        let network = SendError {
+            message: "x".into(),
+            kind: "network",
+            invalid_token: false,
+            unregistered: false,
+            retryable: true,
+        };
+        assert_eq!(network.kind(), "network");
+    }
+
+    /// `/push/token` 的鉴权契约：只认读令牌，写令牌打这个口是 403。
+    /// 写口（`/push/send`、`/push/token/delete`）反过来也不收读令牌 —— 两条口子各管各的。
+    #[tokio::test]
+    async fn push_token_registration_accepts_only_the_read_token() {
+        let dir = std::env::temp_dir().join(format!("dsh-directory-push-auth-{}", uuid::Uuid::new_v4()));
+        let state = AppState::open(
+            crate::state::Limits::from_env(),
+            &dir.join("tokens.jsonl"),
+            Some(&dir.join("push.jsonl")),
+        )
+        .unwrap();
+        {
+            let mut inner = state.inner.write().await;
+            inner.tokens.insert(
+                "aaaaaaaa".into(),
+                crate::token_store::TokenEntry {
+                    token: "write-token".into(),
+                    read_token: Some("read-token".into()),
+                    last_seen: 1,
+                    expires_at: Some(now_secs() + 3600),
+                },
+            );
+        }
+        let headers = |token: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-dsh-instance", "aaaaaaaa".parse().unwrap());
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            headers
+        };
+        assert_eq!(
+            authorized(&state, &headers("read-token"), false).await.unwrap(),
+            "aaaaaaaa"
+        );
+        let rejected = authorized(&state, &headers("write-token"), false)
+            .await
+            .expect_err("读口不收写令牌");
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+
+        assert_eq!(
+            authorized(&state, &headers("write-token"), true).await.unwrap(),
+            "aaaaaaaa"
+        );
+        let rejected = authorized(&state, &headers("read-token"), true)
+            .await
+            .expect_err("写口不收读令牌");
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// 派发那条路真的把电脑实例号传进去了：只断言组装函数的话，接错字段照样是绿的。

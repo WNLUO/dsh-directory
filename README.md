@@ -46,6 +46,7 @@ cargo run --release
 | `APNS_TOPIC` | App 的 bundle id，即推送的 topic | `com.dsh.mobile` |
 | `HMS_PROJECT_ID` | 鸿蒙 AGC 项目 ID，V3 发送路径用 | 空 |
 | `HMS_SERVICE_ACCOUNT_FILE` | AGC 下载的服务账号 JSON 路径（支持 `~/`）；与 `HMS_PROJECT_ID` 缺一就是鸿蒙推送关闭 | 空 |
+| `HMS_CATEGORY` | 鸿蒙通知自分类类目，必须与 AGC 实际申请并通过的 `category` **逐字一致**；本项目是否已申请 `WORK` 未确认 | `WORK` |
 | `MAX_CONNS_PER_IP` | 单来源 IP 的并发连接上限 | `50` |
 | `REG_RATE_PER_SEC` | 全局新注册速率（每秒） | `500` |
 | `REG_RATE_BURST` | 全局注册突发上限 | `1000` |
@@ -138,14 +139,17 @@ APP  → 总控   { "type": "ask" }
 
 ## 离线推送（APNs / 鸿蒙）
 
-推送只在这一层做：中转（含自建中转）既不用配推送凭据，也不用管令牌。两个入口，都用设备那枚
-实例令牌鉴权（`Authorization: Bearer <token>` + `X-Dsh-Instance`，与查地址同一枚）：
+推送只在这一层做：中转（含自建中转）既不用配推送凭据，也不用管令牌。两个入口，都用设备令牌
+鉴权（`Authorization: Bearer <token>` + `X-Dsh-Instance`）：读口用读令牌，写口用写令牌。
 
 | 入口 | 谁打 | 正文 |
 | --- | --- | --- |
 | `POST /push/token` | APP | `{deviceId, token, platform?, env?}`：这台手机在这台电脑上的推送令牌；`platform` 为 `ios`（缺省）或 `harmony` |
 | `POST /push/send` | 插件 | `{title, body?, sessionId?, category?, interaction?}`：一条要发的通知 |
 
+- `/push/token` 只认**读令牌**（`verify_read_token`）。写令牌能改设备地址、能发通知，不拿来
+  登记推送令牌；拿写令牌打这个口会 403。APP 会话里暂时只有写令牌时应当等心跳 / 重连把读令牌
+  带上来再报，不要退回写令牌重试。
 - 令牌按 `(instanceId, deviceId)` 存一份，**不随设备断线删除**；同一台电脑可以有多台手机。
 - `POST /push/send` 推给该实例登记过的**全部**手机，触发点仍是宿主（任务收尾、审批 / 提问卡）。
   响应只说「收到几条目标」，真正的发送在后台跑；每实例限一分钟 60 条、突发 20 条。
@@ -157,8 +161,19 @@ APP  → 总控   { "type": "ask" }
   成功就改记这台设备的环境——开发者拿手机自测不用手工切。`410 Unregistered` 直接摘掉令牌。
 - 鸿蒙用服务账号私钥签 PS256 JWT 作 Bearer，打 V3 接口；入口信息放在
   `payload.notification.clickAction.data.dsh_entry`（JSON 串，含
-  `{to, device, session, title}`），点通知进对应会话。华为确认令牌失效时摘登记。
+  `{to, device, session}`），点通知进对应会话。**不带标题**：点开后标题由 App 按会话 id 查
+  本地会话表回填，不依赖载荷。华为确认令牌失效时摘登记。
+- 鸿蒙载荷按华为上限收敛：通知标题 / 正文先按 1024 / 3072 字节（设备侧展示上限）截断，
+  整条请求再压进 4096 字节预算（不含 push token，超了整条拒收，错误码 `80300008`）；
+  `clickAction.data` 守 1024 字节。依据：Push Kit [使用约束](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/push-scenariozed-api-intro)
+  与 [请求体参数说明](https://developer.huawei.com/consumer/cn/doc/harmonyos-references/push-scenariozed-api-request-param)。
+  `notification.category` 由 `HMS_CATEGORY` 配置（默认 `WORK`）；它必须与 AGC
+  「推送服务 → 配置 → 自分类权益」里实际申请并通过的类目逐字一致，否则华为会归到资讯营销类，
+  受单设备每日 2 / 5 条频控。**本项目 AGC 侧是否已申请 `WORK` 尚未确认。**
 - 推送令牌与设备令牌一样落盘，重启后继续用；推送服务说令牌失效时才删。
+- 发送失败只记日志、不新增落盘计数；日志行带 `kind=`（`invalid-token` / `unregistered` /
+  `throttled` / `server` / `network` / `auth` / `payload` / `params` / `rights` / `rejected`），
+  按它聚合就是各原因的失败计数。
 
 **苹果这把密钥是全项目唯一的苹果凭据**：`.p8` 不过期、能推该团队全部 App，别提交进仓库，放
 `dsh-directory.env` 或服务器上的一个 600 文件里。鸿蒙的服务账号 JSON 同样只放服务器本地，
