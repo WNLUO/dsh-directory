@@ -82,12 +82,13 @@
 - 入口两个，都用设备那枚实例令牌鉴权（`Authorization: Bearer` + `X-Dsh-Instance`）：
   APP 打 `POST /push/token` 报这台手机的 APNs 令牌；插件打 `POST /push/send` 请求发一条。
   插件走 HTTPS 直连总控，不再经隧道帧（`pushRegister` / `pushSend` 两条帧已在中转与插件两侧退役）。
-- 存储：`(instanceId, deviceId) → {token, platform, env, updatedAt}` 追加日志落盘
+- 存储：`(instanceId, deviceId) → {token, platform, env, updatedAt, notificationPreferences}` 追加日志落盘
   （`PUSH_STORE_PATH`，默认 `data/push-tokens.jsonl`，权限 600），重放得到当前表，定期压缩；
   删除也记一条（苹果说令牌失效时），重启后不会把死令牌带回来。`MAX_PUSH_TOKENS` 到线后按最久
   未更新淘汰。
 - 推送一律带声音：App 侧的按事件分级 / 单会话静音已整体下线，声音与静音交给系统通知设置；
-  宿主侧也不再按 `notification-prefs` 拦推送。通知栏按钮由 `category` 决定。
+  宿主不再按偏好拦；总控按每台手机随令牌上报的 `notificationPreferences` 逐设备过滤（会话 → 工作区
+  → 全局继承，未覆盖放行）。通知栏按钮由 `category` 决定。
 - 环境（沙盒 / 生产）：APP 不报环境时按生产记；真发时苹果回 `BadDeviceToken` 就换另一个端点
   再试一次，成功即改记该设备的环境。所以 Xcode 直接装的开发版和 TestFlight / 商店版可以同时用，
   不用手工切。`410 Unregistered` 直接摘令牌。
