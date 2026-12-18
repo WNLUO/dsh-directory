@@ -1,3 +1,4 @@
+// 本次改动：HMS 用例改走发送路径的载荷装配，入口身份只从已认证的实例号来，不再手搓一条内容。
 // 本次改动：鸿蒙载荷的入口 `device` 填电脑实例号（点通知落回那台电脑），不再填手机安装号。
 // 本次改动：推送按平台分派，登记口规范化平台，并新增鸿蒙 HMS Push Kit 发送。
 // 本次改动：APP 登记口认读令牌，宿主的撤销与发送口认写令牌。
@@ -1025,6 +1026,28 @@ struct NotificationContent {
 }
 
 impl NotificationContent {
+    /// 一条通知的内容。实例号只有一处来源：`send_handler` 里 `authorized` 认出来的那个，
+    /// 别的地方不要另拼。
+    fn new(
+        instance_id: &str,
+        title: &str,
+        body: &str,
+        session_id: &str,
+        workspace_id: &str,
+        category: &str,
+        interaction: Option<Value>,
+    ) -> Self {
+        Self {
+            instance_id: instance_id.to_string(),
+            title: title.to_string(),
+            body: body.to_string(),
+            session_id: session_id.to_string(),
+            workspace_id: workspace_id.to_string(),
+            category: category.to_string(),
+            interaction,
+        }
+    }
+
     fn apns_payload(&self) -> Value {
         let mut payload = build_payload(
             &self.instance_id,
@@ -1044,6 +1067,26 @@ impl NotificationContent {
     fn hms_payload(&self, token: &str) -> Value {
         build_hms_message(token, &self.instance_id, &self.title, &self.body, &self.session_id)
     }
+}
+
+/// 把一条内容拆成逐台要发的载荷：平台决定用哪套模板，身份（实例号 / 会话）只从 `content`
+/// 取。元组第一格是登记表里的目标键（手机安装号），它只用来记日志 / 摘令牌，不该出现在
+/// 载荷里——入口那个 `device` 永远是电脑实例号。
+fn deliveries_for(
+    content: &NotificationContent,
+    targets: Vec<(String, PushEntry)>,
+) -> Vec<(String, PushEntry, Value)> {
+    targets
+        .into_iter()
+        .map(|(device_id, entry)| {
+            let payload = if entry.platform == "harmony" {
+                content.hms_payload(&entry.token)
+            } else {
+                content.apns_payload()
+            };
+            (device_id, entry, payload)
+        })
+        .collect()
 }
 
 /// `POST /push/send`：插件在任务收尾 / 待处理卡片出现时打这里。正文
@@ -1119,15 +1162,15 @@ async fn send_handler(
     if targets.is_empty() {
         return reply(StatusCode::OK, json!({ "ok": true, "targets": 0 }));
     }
-    let content = NotificationContent {
-        instance_id: instance_id.clone(),
-        title: title.clone(),
-        body: body.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
-        session_id: session_id.clone(),
-        workspace_id: workspace_id.clone(),
-        category: category.clone(),
-        interaction: interaction.clone(),
-    };
+    let content = NotificationContent::new(
+        &instance_id,
+        &title,
+        body.get("body").and_then(Value::as_str).unwrap_or(""),
+        &session_id,
+        &workspace_id,
+        &category,
+        interaction,
+    );
     let targets_len = targets.len();
     let task_state = state.clone();
     tokio::spawn(async move {
@@ -1170,14 +1213,13 @@ async fn forget_token(state: &AppState, instance_id: &str, device_id: &str, toke
 
 /// 逐台按平台分派：ios 走 APNs，harmony 走 HMS；内容来自同一份 `NotificationContent`。
 async fn dispatch(state: &AppState, content: NotificationContent, targets: Vec<(String, PushEntry)>) {
+    let deliveries = deliveries_for(&content, targets);
     let instance_id = content.instance_id.as_str();
-    let apns_payload = content.apns_payload();
-    for (device_id, entry) in targets {
+    for (device_id, entry, payload) in deliveries {
         if entry.platform == "harmony" {
             let Some(client) = hms_client() else {
                 continue;
             };
-            let payload = content.hms_payload(&entry.token);
             match send_hms_with_retry(&client, &entry.token, &payload).await {
                 Ok(()) => {}
                 Err(error) => {
@@ -1193,13 +1235,13 @@ async fn dispatch(state: &AppState, content: NotificationContent, targets: Vec<(
         let Some(client) = apns_client() else {
             continue;
         };
-        let outcome = match send_with_retry(&client, &entry.token, &entry.env, &apns_payload).await {
+        let outcome = match send_with_retry(&client, &entry.token, &entry.env, &payload).await {
             Ok(()) => Ok(()),
             // 环境猜错（开发版令牌打到生产入口）就换另一头再试一次，成功就改记。
             // 410 是令牌注销了，换环境也一样，直接摘。
             Err(error) if error.invalid_token && !error.unregistered => {
                 let other = other_env(&entry.env);
-                match send_with_retry(&client, &entry.token, other, &apns_payload).await {
+                match send_with_retry(&client, &entry.token, other, &payload).await {
                     Ok(()) => {
                         let mut inner = state.inner.write().await;
                         if let Err(store_error) = inner.set_push_env(
@@ -1665,24 +1707,40 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
     }
 
     /// 派发那条路真的把电脑实例号传进去了：只断言组装函数的话，接错字段照样是绿的。
+    ///
+    /// 载荷走派发用的同一份装配（`deliveries_for`），内容走构造器；目标那条登记（键是手机
+    /// 安装号）只贡献令牌，入口里的设备必须是电脑实例号。
     #[test]
     fn hms_entry_targets_the_computer_instance() {
-        let content = NotificationContent {
-            instance_id: "computer-1".into(),
-            title: "完成".into(),
-            body: "✓".into(),
-            session_id: "sess-9".into(),
-            workspace_id: String::new(),
-            category: String::new(),
-            interaction: None,
+        let content = NotificationContent::new("computer-1", "完成", "✓", "sess-9", "", "", None);
+        let target = PushEntry {
+            token: "phone-token-1".into(),
+            platform: "harmony".into(),
+            env: "production".into(),
+            updated_at: 1,
+            notification_preferences: json!({}),
         };
-        let payload = content.hms_payload("tok-1");
+        let deliveries = deliveries_for(&content, vec![("phone-install-1".to_string(), target)]);
+        let (device_id, _, payload) = &deliveries[0];
+        assert_eq!(device_id, "phone-install-1", "目标键是手机安装号，与载荷里的设备不是一回事");
         let data = payload["payload"]["notification"]["clickAction"]["data"]
             .as_object()
             .expect("clickAction.data 必须是对象");
         let entry: Value = serde_json::from_str(data["dsh_entry"].as_str().unwrap()).unwrap();
-        assert_eq!(entry["device"], "computer-1");
+        assert_eq!(entry["device"], "computer-1", "入口落回那台电脑，不是手机安装号");
         assert_eq!(entry["session"], "sess-9");
+        assert_eq!(payload["target"]["token"], json!(["phone-token-1"]));
+
+        // 苹果那一支的实例号同源：两边都从 content 取，不在分支里另拼。
+        let ios = PushEntry {
+            token: "apns-token-1".into(),
+            platform: "ios".into(),
+            env: "production".into(),
+            updated_at: 1,
+            notification_preferences: json!({}),
+        };
+        let ios_payload = deliveries_for(&content, vec![("phone-install-1".to_string(), ios)]);
+        assert_eq!(ios_payload[0].2["instanceId"], "computer-1");
     }
 
     /// 只有明确的令牌失效才摘；鉴权、权益、参数类错误不能把有效令牌删掉。
