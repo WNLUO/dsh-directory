@@ -1,3 +1,4 @@
+// 本次改动：鸿蒙载荷的入口 `device` 填电脑实例号（点通知落回那台电脑），不再填手机安装号。
 // 本次改动：推送按平台分派，登记口规范化平台，并新增鸿蒙 HMS Push Kit 发送。
 // 本次改动：APP 登记口认读令牌，宿主的撤销与发送口认写令牌。
 // 本次改动：登记入口直接写偏好值，并去掉老插件按 category 猜 pending 的兜底。
@@ -700,10 +701,14 @@ fn hms_send_url(project_id: &str) -> String {
 /// 鸿蒙 V3 通知体。V3 没有 V1 的 `message.data`：入口信息放
 /// `payload.notification.clickAction.data`，点通知时作为 Want 参数交给客户端；
 /// `category` / `clickAction` 在 V3 是必填项。
-fn build_hms_message(token: &str, device_id: &str, title: &str, body: &str, session_id: &str) -> Value {
+///
+/// 入口里的 `device` 是**电脑实例号**：客户端把 `dsh_entry` 原样交给 `openChat` 当设备记录 id
+/// （鸿蒙设备记录的主键就是电脑实例号）。填手机自己的安装号会落到一台不存在的设备上，点开
+/// 什么都打不开 —— 与 APNs 载荷顶层那个 `instanceId` 同一口径。
+fn build_hms_message(token: &str, instance_id: &str, title: &str, body: &str, session_id: &str) -> Value {
     let entry = json!({
         "to": "recent",
-        "device": device_id,
+        "device": instance_id,
         "session": session_id,
         "title": title,
     });
@@ -1036,8 +1041,8 @@ impl NotificationContent {
         payload
     }
 
-    fn hms_payload(&self, token: &str, device_id: &str) -> Value {
-        build_hms_message(token, device_id, &self.title, &self.body, &self.session_id)
+    fn hms_payload(&self, token: &str) -> Value {
+        build_hms_message(token, &self.instance_id, &self.title, &self.body, &self.session_id)
     }
 }
 
@@ -1172,7 +1177,7 @@ async fn dispatch(state: &AppState, content: NotificationContent, targets: Vec<(
             let Some(client) = hms_client() else {
                 continue;
             };
-            let payload = content.hms_payload(&entry.token, &device_id);
+            let payload = content.hms_payload(&entry.token);
             match send_hms_with_retry(&client, &entry.token, &payload).await {
                 Ok(()) => {}
                 Err(error) => {
@@ -1632,7 +1637,7 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
             hms_send_url("project-1"),
             "https://push-api.cloud.huawei.com/v3/project-1/messages:send"
         );
-        let payload = build_hms_message("tok-1", "phone-1", "完成", "任务结束", "sess-9");
+        let payload = build_hms_message("tok-1", "computer-1", "完成", "任务结束", "sess-9");
         // V1 的 message / validate_only 形状不能残留。
         assert!(payload.get("message").is_none());
         assert!(payload.get("validate_only").is_none());
@@ -1649,13 +1654,35 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
             entry,
             json!({
                 "to": "recent",
-                "device": "phone-1",
+                // 入口落回那台电脑：电脑实例号，不是手机自己的安装号。
+                "device": "computer-1",
                 "session": "sess-9",
                 "title": "完成",
             })
         );
         assert_eq!(payload["target"]["token"], json!(["tok-1"]));
         assert_eq!(payload["pushOptions"]["testMessage"], false);
+    }
+
+    /// 派发那条路真的把电脑实例号传进去了：只断言组装函数的话，接错字段照样是绿的。
+    #[test]
+    fn hms_entry_targets_the_computer_instance() {
+        let content = NotificationContent {
+            instance_id: "computer-1".into(),
+            title: "完成".into(),
+            body: "✓".into(),
+            session_id: "sess-9".into(),
+            workspace_id: String::new(),
+            category: String::new(),
+            interaction: None,
+        };
+        let payload = content.hms_payload("tok-1");
+        let data = payload["payload"]["notification"]["clickAction"]["data"]
+            .as_object()
+            .expect("clickAction.data 必须是对象");
+        let entry: Value = serde_json::from_str(data["dsh_entry"].as_str().unwrap()).unwrap();
+        assert_eq!(entry["device"], "computer-1");
+        assert_eq!(entry["session"], "sess-9");
     }
 
     /// 只有明确的令牌失效才摘；鉴权、权益、参数类错误不能把有效令牌删掉。
