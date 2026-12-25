@@ -1,3 +1,4 @@
+// 2026-12-26：暴露队列写失败与待发条数，供 healthz 只读查看。
 // 本次改动：新增持久幂等推送队列：发送前先落盘、按 (实例, eventId, 设备) 去重、失败跨请求重排。
 //! 推送队列：先把「该发什么」落盘，再回 202；发送在后台按秒重试，重启后接着发。
 //!
@@ -542,6 +543,11 @@ impl PushQueue {
 
     pub fn len(&self) -> usize {
         self.items.len()
+    }
+
+    /// 写失败后队列会一直拒收，直到进程重启；healthz 靠这一格把「停摆了」暴露出来。
+    pub fn failed(&self) -> bool {
+        self.failed
     }
 
     #[cfg(test)]

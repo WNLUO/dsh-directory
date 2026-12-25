@@ -1,3 +1,4 @@
+// 2026-12-26：healthz 报出推送队列的写失败状态与待发条数。
 // 本次改动：启动实时活动令牌日志（ActivityKit 结束推送用）。
 // 本次改动：启动持久推送队列并拉起后台重试 worker。
 // 本次改动：定时清理按 IP 连接限流的过期计数桶。
@@ -101,13 +102,27 @@ async fn main() {
 }
 
 async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
-    let g = state.inner.read().await;
-    let watchers: usize = g.watchers.values().map(|m| m.len()).sum();
+    let (devices, watchers) = {
+        let g = state.inner.read().await;
+        let watchers: usize = g.watchers.values().map(|m| m.len()).sum();
+        (g.devices.len(), watchers)
+    };
+    // 队列有自己的一把锁；只读看一格，别为了 healthz 去拿全局写锁。
+    let (queue_failed, queue_pending) = crate::push_queue::global()
+        .map(|queue| {
+            let guard = queue.lock().unwrap_or_else(|error| error.into_inner());
+            (guard.failed(), guard.len())
+        })
+        .unwrap_or((false, 0));
     Json(serde_json::json!({
         "ok": true,
-        "devices": g.devices.len(),
+        "devices": devices,
         "watchers": watchers,
         "push": push::enabled(),
+        "pushQueue": {
+            "failed": queue_failed,
+            "pending": queue_pending,
+        },
     }))
 }
 

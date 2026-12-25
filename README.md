@@ -58,7 +58,9 @@ cargo run --release
 | `REG_FAIL_BURST` | 单 IP 未授权注册的突发次数额度 | `5` |
 | `REG_FAIL_REFILL_SECS` | 额度用尽后，单 IP 每隔多少秒恢复一次尝试机会 | `300` |
 
-健康检查：`GET /healthz` → `{"ok":true,"devices":N,"watchers":M,"push":true|false}`。
+健康检查：`GET /healthz` →
+`{"ok":true,"devices":N,"watchers":M,"push":true|false,"pushQueue":{"failed":false,"pending":N}}`；
+`failed=true` 表示队列写失败后已停摆，得重启服务才能恢复接收。
 
 ## 身份、加密与令牌
 
@@ -150,8 +152,8 @@ APP  → 总控   { "type": "ask" }
 | 入口 | 谁打 | 正文 |
 | --- | --- | --- |
 | `POST /push/token` | APP | `{deviceId, token, platform?, env?}`：这台手机在这台电脑上的推送令牌；`platform` 为 `ios`（缺省）或 `harmony` |
-| `POST /push/live-activity/token` | APP | `{deviceId, activityId, sessionId, token, env?}`：这张实时活动自己的 ActivityKit 推送令牌 |
-| `POST /push/send` | 插件 | `{eventId?, title, body?, sessionId?, workspaceId?, kind?, category?, interaction?, deviceId?}`：一条要发的通知 |
+| `POST /push/live-activity/token` | APP | `{deviceId, activityId, sessionId, token, env?, startedAt?, brand?, style?, title?}`：这张实时活动自己的 ActivityKit 推送令牌与身份 |
+| `POST /push/send` | 插件 | `{eventId?, title, body?, sessionId?, workspaceId?, kind?, category?, interaction?, deviceId?, endedAt?}`：一条要发的通知 |
 
 - `/push/token` 只认**读令牌**（`verify_read_token`）。写令牌能改设备地址、能发通知，不拿来
   登记推送令牌；拿写令牌打这个口会 403。APP 会话里暂时只有写令牌时应当等心跳 / 重连把读令牌
@@ -162,17 +164,24 @@ APP  → 总控   { "type": "ask" }
   按退避重试；每实例限一分钟 60 条、突发 20 条。没有目标时回 200。
 - `POST /push/live-activity/token` 与 `/push/token` 同一套**读令牌**鉴权（写令牌 403），四格缺一
   回 400。按 `(instanceId, deviceId, activityId)` 存一份，同一活动后报的覆盖先报的；落盘
-  （0600）后重启恢复。12 小时没再上报的当死记录，全表最多两万条，超出按 `updatedAt` 最旧的淘汰。
+  （0600）后重启恢复。`startedAt`（Unix 毫秒）、`brand`、`style`（`DshLiveStyle` 序列化后的 JSON
+  字符串）、`title` 是可选的活动身份，结束推送时原样带回；老记录缺这四格按空处理。
+  12 小时没再上报的当死记录，全表最多两万条，超出按 `updatedAt` 最旧的淘汰。
 - `/push/send` 收到 `kind=completed|failed` 时，按目标设备（`deviceId` 空 = 该实例全部）与
   `sessionId` 找这张会话的活动令牌，**异步**发 ActivityKit 结束推送；`kind=pending` 不发 ——
   运行中 / 等你处理的本地更新仍由 App 自己推给 ActivityKit，总控只在会话结束这一刻补一刀，
-  防的是 App 被系统挂起、自己收不了尾。
+  防的是 App 被系统挂起、自己收不了尾。插件带 `endedAt`（Unix 毫秒）时只收起点不晚于
+  `endedAt + 5s` 的活动：迟到的旧完成事件不会把同会话里新开的卡收掉；老插件 / 老记录缺任一端
+  仍按原行为发。
 - 结束推送的请求头：`apns-push-type: liveactivity`、`apns-topic: <APNS_TOPIC>.push-type.liveactivity`、
   `apns-priority: 10`、`apns-expiration`（5 分钟后丢弃）。载荷是 `aps.timestamp` + `aps.event=end` +
   `aps.dismissal-date`（5 分钟后卡片消失）+ `aps.content-state`，只填 App 那张 `ContentState` 必需的
   几格（`summary/status/brand/running/pending/runningCount/pendingCount/finished/elapsed/islandKind/
-  islandWord/cardPrimary/islandPrimary/targetDevice/targetSession/targetTitle`），缺的字段由客户端
-  `Codable` 默认值兜底；塞客户端不认识的字段会被当无效内容。
+  islandWord/cardPrimary/islandPrimary/targetDevice/targetSession/targetTitle`，有样式时再加
+  `style` 对象），每枚活动令牌按自己的登记单独组装：`targetDevice` 是手机设备记录 id（不是电脑
+  实例号），标题 / 品牌 / 样式从活动登记回填，`elapsed` 从 `startedAt` 算到当前并定格成
+  `m:ss` / `h:mm:ss`，没有起点写 `0:00`。不写 `startedAt` —— ActivityKit 的 `Date` 是 2001
+  参考秒。缺的字段由客户端 `Codable` 默认值兜底；塞客户端不认识的字段会被当无效内容。
 - 结束推送不落队列，尽力而为：环境与普通通知同一套（`BadDeviceToken` 换另一头再试一次，成功就改记
   这张活动的环境；`410 Unregistered` 直接摘令牌），抖动失败重发一次，仍失败只记一条带
   实例 / 设备 / 活动 / 会话 / 原因的日志，不影响 `/push/send` 的 202。
@@ -183,7 +192,9 @@ APP  → 总控   { "type": "ask" }
   标题 / 正文 / 会话来自同一份内容。
 - APNs 载荷与中转时代一致：`aps.alert` + `sound`，`category` 决定通知栏按钮，`interaction` 原样进
   顶层 `dshInteraction`；有 `eventId` 时顶层再带 `eventId`，`aps.thread-id` 按会话分组，
-  `apns-collapse-id` 按会话 + 事件折叠。超 3800 字节先丢交互数据、再丢类别、最后截正文。
+  `apns-collapse-id` 按事件槽折叠（同一轮 completed / failed、同一张卡的占位 → 真 id 共用一个
+  槽），超过 64 字节用 16 字符短 id。普通提醒带 `apns-expiration`（15 分钟后丢弃），手机离线时
+  苹果不会只试一次。超 3800 字节先丢交互数据、再丢类别、最后截正文。
 - 环境：`env` 缺省按生产记。真发时苹果回 `BadDeviceToken` 就换另一个端点（沙盒 / 生产）再试一次，
   成功就改记这台设备的环境——开发者拿手机自测不用手工切。`410 Unregistered` 直接摘掉令牌。
 - 鸿蒙用服务账号私钥签 PS256 JWT 作 Bearer，打 V3 接口；入口信息放在

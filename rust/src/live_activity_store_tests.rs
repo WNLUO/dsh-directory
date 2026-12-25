@@ -1,3 +1,4 @@
+// 2026-12-26：补元数据字段的落盘重放与本轮过滤用到的起点读取。
 // 本次改动：新增实时活动令牌日志的测试：重放、覆盖、TTL、上限、按会话查询与按值删除。
 //! 实时活动令牌日志：重启重放、同活动覆盖、TTL 与上限淘汰、按会话查询、按值删除、跨重启不留死令牌。
 
@@ -23,7 +24,39 @@ fn entry(token: &str, session: &str, updated_at: u64) -> LiveActivityEntry {
         session_id: session.into(),
         updated_at,
         env: "production".into(),
+        started_at: None,
+        brand: None,
+        style: None,
+        title: None,
     }
+}
+
+/// 旧版本写下的记录只有四格：新字段全缺也必须能读出来，重启不能因为升级而拒启动。
+#[test]
+fn legacy_records_without_metadata_still_load() {
+    let path = path();
+    let now = now_secs();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        format!(
+            "{{\"instance_id\":\"inst-a\",\"device_id\":\"phone-1\",\"activity_id\":\"act-1\",\
+             \"entry\":{{\"token\":\"t1\",\"session_id\":\"s1\",\"updated_at\":{now},\
+             \"env\":\"sandbox\"}}}}\n"
+        ),
+    )
+    .unwrap();
+    let store = LiveActivityStore::open(&path).unwrap();
+    let found = store.tokens_for_at("inst-a", "phone-1", "s1", now);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].1.token, "t1");
+    assert_eq!(found[0].1.env, "sandbox");
+    assert_eq!(found[0].1.started_at, None);
+    assert_eq!(found[0].1.brand, None);
+    assert_eq!(found[0].1.style, None);
+    assert_eq!(found[0].1.title, None);
+    drop(store);
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]

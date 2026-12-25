@@ -1,3 +1,4 @@
+# 2026-12-26：补推送队列与实时活动令牌的落盘路径，与 README 的持久目录一致。
 # 总控服务：在线地址驻内存，设备令牌与推送令牌都保存在systemd管理的持久目录。
 # 离线推送的 APNS_* / HMS_* 配置放在 EnvironmentFile（dsh-directory.env）里，不写进这个单元。
 [Unit]
@@ -14,6 +15,8 @@ StateDirectory=dsh-directory
 StateDirectoryMode=0700
 Environment=TOKEN_STORE_PATH=/var/lib/dsh-directory/tokens.jsonl
 Environment=PUSH_STORE_PATH=/var/lib/dsh-directory/push-tokens.jsonl
+Environment=PUSH_LIVE_ACTIVITY_PATH=/var/lib/dsh-directory/live-activity-tokens.jsonl
+Environment=PUSH_QUEUE_PATH=/var/lib/dsh-directory/push-queue.jsonl
 # 限制内存分配分块数：高核数机器上长连接的高频分配会让 glibc 攒出上百块 64MB 堆且不归还。
 Environment=MALLOC_ARENA_MAX=8
 EnvironmentFile=/opt/dsh-directory/dsh-directory.env

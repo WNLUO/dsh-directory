@@ -1,3 +1,4 @@
+// 2026-12-26：记录活动自己的起点、品牌、样式与标题，结束推送按这一轮的真实身份收尾。
 // 本次改动：新增实时活动令牌日志：按 (实例, 设备, 活动) 覆盖，按会话查，TTL 12 小时、上限 2 万条。
 //! 实时活动（Live Activity）令牌：App 在窗口内把每张活动的 ActivityKit 推送令牌报上来，
 //! 任务收尾时总控拿这枚令牌直接给苹果发 `end`，不用等 App 被系统唤醒。
@@ -21,6 +22,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::state::now_secs;
 
@@ -44,6 +46,18 @@ pub struct LiveActivityEntry {
     /// 这枚令牌属于苹果的哪个环境：`production` / `sandbox`。老记录缺这一格按生产算。
     #[serde(default = "default_env")]
     pub env: String,
+    /// 这张活动的计时起点（Unix 毫秒）。老记录没有，结束时就写 `0:00` 定格。
+    #[serde(default)]
+    pub started_at: Option<u64>,
+    /// 卡片上显示的品牌名，由 App 上报；缺省不显示。
+    #[serde(default)]
+    pub brand: Option<String>,
+    /// `DshLiveStyle` 序列化后的对象，由 App 上报；结束推送原样带回，卡片样式不丢。
+    #[serde(default)]
+    pub style: Option<Value>,
+    /// 这张活动上报时的标题，优先于结束通知的标题。
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 fn default_env() -> String {

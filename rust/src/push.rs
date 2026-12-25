@@ -1,3 +1,5 @@
+// 2026-12-26：结束推送按这一轮活动收尾（不再误收同会话新活动），回填设备 / 样式 / 计时；
+// 折叠 id 改按事件槽、普通提醒补 apns-expiration。
 // 本次改动：新增实时活动令牌登记口与 ActivityKit 结束推送（任务完成 / 失败时替 App 收尾）。
 // 本次改动：发送口改为持久队列（eventId 幂等、跨重启重试），APNs 载荷与头带 eventId / 会话线程。
 // 本次改动：HMS 用例改走发送路径的载荷装配，入口身份只从已认证的实例号来，不再手搓一条内容。
@@ -121,6 +123,37 @@ fn byte_prefix(value: &str, max: usize) -> &str {
     &value[..end]
 }
 
+/// 事件槽：从 `eventId` 截到 `:turn:<turn>` 或 `:card:<rpcId>` 的末尾。
+///
+/// 同一轮的 completed / failed、同一张卡的占位 → 真 id 落在同一个槽里；没有这两段的
+/// 老形状 eventId 返回 `None`，由调用方按旧行为带上会话前缀。
+fn event_slot(event_id: &str) -> Option<&str> {
+    let mut end: Option<usize> = None;
+    for marker in [":turn:", ":card:"] {
+        let Some(start) = event_id.find(marker) else {
+            continue;
+        };
+        let value_start = start + marker.len();
+        let value_end = event_id[value_start..]
+            .find(':')
+            .map(|offset| value_start + offset)
+            .unwrap_or(event_id.len());
+        end = Some(end.map_or(value_end, |current| current.min(value_end)));
+    }
+    end.map(|end| &event_id[..end])
+}
+
+/// FNV-1a 64 位十六进制短 id。只用于把超过 APNs 64 字节上限的折叠 id 压成定长 16 字符，
+/// 不做安全校验；同一槽每次算出同一个值，重投才能互相替换。
+fn fnv1a64_hex(value: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 /// 按 UTF-8 字符边界截断设备号。
 fn truncate_device_id(value: &str) -> &str {
     byte_prefix(value, MAX_DEVICE_ID_BYTES)
@@ -139,6 +172,10 @@ const LIVE_ACTIVITY_TOPIC_SUFFIX: &str = ".push-type.liveactivity";
 const LIVE_ACTIVITY_EXPIRATION_SECS: u64 = 300;
 /// 结束后卡片自动消失的时间：同一个 5 分钟，让锁屏上的人看见「完了」再消失。
 const LIVE_ACTIVITY_DISMISSAL_SECS: u64 = 300;
+/// 普通提醒离线保留 15 分钟：手机不在线时苹果至少还会按这一格继续投，而不是只试一次。
+const ALERT_EXPIRATION_SECS: u64 = 900;
+/// 结束事件与活动起点的容差：同一轮收尾与起点前后脚到，别被毫秒差挡掉。
+const LIVE_ACTIVITY_ROUND_TOLERANCE_MS: u64 = 5_000;
 
 /// 鸿蒙 Push Kit：服务账号 JWT 的 audience 与按 projectId 发送的入口。
 const HMS_JWT_AUD: &str = "https://oauth-login.cloud.huawei.com/oauth2/v3/token";
@@ -473,8 +510,14 @@ impl ApnsClient {
         payload: &Value,
         collapse_id: Option<&str>,
     ) -> Result<(), SendError> {
-        self.deliver(token, env, payload, &alert_headers(&self.config.topic), collapse_id)
-            .await
+        self.deliver(
+            token,
+            env,
+            payload,
+            &alert_headers(&self.config.topic, now_secs()),
+            collapse_id,
+        )
+        .await
     }
 
     /// 发一条 ActivityKit 结束推送。头与普通通知不同（topic 带后缀、push-type 是 liveactivity、
@@ -825,13 +868,17 @@ fn live_activity_topic(bundle: &str) -> String {
     format!("{bundle}{LIVE_ACTIVITY_TOPIC_SUFFIX}")
 }
 
-/// 普通通知的请求头。
-fn alert_headers(bundle: &str) -> Vec<(&'static str, String)> {
+/// 普通通知的请求头。`apns-expiration` 给手机离线留 15 分钟，过了才丢。
+fn alert_headers(bundle: &str, now: u64) -> Vec<(&'static str, String)> {
     vec![
         // 令牌鉴权必须自带 topic（App 的 bundle id），否则苹果回 MissingTopic。
         ("apns-topic", bundle.to_string()),
         ("apns-push-type", "alert".to_string()),
         ("apns-priority", "10".to_string()),
+        (
+            "apns-expiration",
+            now.saturating_add(ALERT_EXPIRATION_SECS).to_string(),
+        ),
     ]
 }
 
@@ -888,13 +935,20 @@ fn build_payload(
 /// 缺的字段客户端 `Codable` 解码有默认值，塞未知字段反而会被当无效内容。
 ///
 /// `running` 必须显式写 false —— 它解码时的缺省是 true，漏了这张卡会显示成还在跑。
+///
+/// 身份、样式与计时按每个 token 自己的登记来：`targetDevice` 是手机设备记录 id（不是电脑
+/// 实例号），`elapsed` 从这张活动的起点算成定格字符串，`style` 是对象才带。
+/// 不写 `startedAt`：ActivityKit 的 `Date` 是 2001 参考秒，硬塞 Unix 秒会变成 1970 年；
+/// 非空 `elapsed` 已经把计时定格。
 fn build_live_activity_end_payload(
-    instance_id: &str,
+    device_id: &str,
     title: &str,
     body: &str,
     session_id: &str,
     kind: &str,
+    entry: &LiveActivityEntry,
     now: u64,
+    now_ms: u64,
 ) -> Value {
     let failed = kind == "failed";
     // 岛右边那一格只有一个字：正文有就用正文（失败原因），没有就退回勾 / 叉。
@@ -907,32 +961,65 @@ fn build_live_activity_end_payload(
     } else {
         body
     };
+    let target_title = entry
+        .title
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .unwrap_or(title);
+    let mut state = json!({
+        "summary": title,
+        "status": body,
+        "brand": entry.brand.as_deref().unwrap_or(""),
+        "running": false,
+        "pending": false,
+        "runningCount": 0,
+        "pendingCount": 0,
+        "finished": true,
+        "elapsed": elapsed_text(entry.started_at, now_ms),
+        "islandKind": if failed { "failed" } else { "done" },
+        "islandWord": island_word,
+        "cardPrimary": title,
+        "islandPrimary": title,
+        "targetDevice": device_id,
+        "targetSession": session_id,
+        "targetTitle": target_title,
+    });
+    if let Some(style) = entry.style.as_ref().filter(|value| value.is_object()) {
+        state["style"] = style.clone();
+    }
     json!({
         "aps": {
             // 苹果按这一刻的钟算计时，缺了就整条不收。
             "timestamp": now,
             "event": "end",
             "dismissal-date": now + LIVE_ACTIVITY_DISMISSAL_SECS,
-            "content-state": {
-                "summary": title,
-                "status": body,
-                "brand": "",
-                "running": false,
-                "pending": false,
-                "runningCount": 0,
-                "pendingCount": 0,
-                "finished": true,
-                "elapsed": "",
-                "islandKind": if failed { "failed" } else { "done" },
-                "islandWord": island_word,
-                "cardPrimary": title,
-                "islandPrimary": title,
-                "targetDevice": instance_id,
-                "targetSession": session_id,
-                "targetTitle": title,
-            }
+            "content-state": state,
         }
     })
+}
+
+/// 定格用时：`m:ss` / `h:mm:ss`，与 iOS 客户端 `durationText` 同一形状。
+/// 没有起点（老记录）时写 `0:00`；空串会让客户端继续跑实时计时器。
+fn elapsed_text(started_at: Option<u64>, now_ms: u64) -> String {
+    let Some(started_at) = started_at else {
+        return "0:00".to_string();
+    };
+    let seconds = now_ms.saturating_sub(started_at).saturating_add(500) / 1000;
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let rest = seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{rest:02}")
+    } else {
+        format!("{minutes}:{rest:02}")
+    }
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn hms_send_url(project_id: &str) -> String {
@@ -1338,7 +1425,8 @@ async fn token_delete_handler(
 }
 
 /// `POST /push/live-activity/token`：App 在前台 / 后台窗口内把每张实时活动的 ActivityKit
-/// 推送令牌报上来。正文 `{deviceId, activityId, sessionId, token, env?}`。
+/// 推送令牌报上来。正文 `{deviceId, activityId, sessionId, token, env?, startedAt?, brand?,
+/// style?, title?}`；后四格是活动自己的身份与样式，结束推送要原样带回。
 ///
 /// 鉴权与 `/push/token` 同一套读令牌：报令牌是读口的事，能发通知、能改地址的写令牌不拿来登记。
 /// 同一 `activityId` 后报的顶掉先报的 —— 活动重启、令牌轮换都往这一条口子上覆盖。
@@ -1376,6 +1464,25 @@ async fn live_activity_token_handler(
         );
     }
     let env = normalize_env(body.get("env").and_then(Value::as_str)).to_string();
+    let started_at = body
+        .get("startedAt")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0);
+    let brand = field("brand");
+    let brand = (!brand.is_empty()).then_some(brand);
+    let title = field("title");
+    let title = (!title.is_empty()).then_some(title);
+    // style 是 `DshLiveStyle` 序列化后的 JSON 字符串；坏串或不是对象就当没报。
+    let style = {
+        let raw = field("style");
+        if raw.is_empty() {
+            None
+        } else {
+            serde_json::from_str::<Value>(&raw)
+                .ok()
+                .filter(Value::is_object)
+        }
+    };
     let Some(store) = crate::live_activity_store::global() else {
         return reply(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1387,6 +1494,10 @@ async fn live_activity_token_handler(
         session_id,
         updated_at: now_secs(),
         env,
+        started_at,
+        brand,
+        style,
+        title,
     };
     let key = LiveActivityKey {
         instance_id,
@@ -1420,6 +1531,8 @@ struct NotificationContent {
     workspace_id: String,
     category: String,
     interaction: Option<Value>,
+    /// 插件报的这一轮结束时刻（Unix 毫秒）。老插件没有，结束推送按老行为发。
+    ended_at: Option<u64>,
 }
 
 impl NotificationContent {
@@ -1434,6 +1547,7 @@ impl NotificationContent {
         workspace_id: &str,
         category: &str,
         interaction: Option<Value>,
+        ended_at: Option<u64>,
     ) -> Self {
         Self {
             instance_id: instance_id.to_string(),
@@ -1444,6 +1558,7 @@ impl NotificationContent {
             workspace_id: workspace_id.to_string(),
             category: category.to_string(),
             interaction,
+            ended_at,
         }
     }
 
@@ -1458,6 +1573,8 @@ impl NotificationContent {
             &item.workspace_id,
             &item.category,
             item.interaction.clone(),
+            // 队列里没有结束时刻这一格：老行为照发，不拿它去猜轮次。
+            None,
         )
     }
 
@@ -1496,20 +1613,29 @@ impl NotificationContent {
         )
     }
 
-    /// `apns-collapse-id`：会话 + 事件，截到苹果的 64 字节上限。
+    /// `apns-collapse-id`：按事件槽折叠，同槽重投互相替换。
     ///
     /// 没有 `eventId` 的老宿主不设这个头：折叠是「同一事件重投替换」，不是把同一会话里的
     /// 完成提醒和待处理卡互相顶掉；老行为保持通知各自堆叠。
+    ///
+    /// 槽从 `eventId` 里截到 `:turn:<turn>` / `:card:<rpcId>` 为止（同一轮 completed /
+    /// failed、同一张卡占位 → 真 id 共用一个槽）。真实 session id 很长时整串会超苹果的
+    /// 64 字节上限，改用稳定的 FNV-1a 短 id，别再把轮次 / 卡片段截掉。
     fn collapse_id(&self) -> Option<String> {
         if self.event_id.is_empty() {
             return None;
         }
-        let raw = if self.session_id.is_empty() {
-            self.event_id.clone()
-        } else {
-            format!("{}:{}", self.session_id, self.event_id)
+        let slot = match event_slot(&self.event_id) {
+            Some(slot) => slot.to_string(),
+            // 老形状的 eventId 没有轮次 / 卡片段：保留会话前缀，不同会话的同名事件不互相顶。
+            None if self.session_id.is_empty() => self.event_id.clone(),
+            None => format!("{}:{}", self.session_id, self.event_id),
         };
-        Some(byte_prefix(&raw, 64).to_string())
+        Some(if slot.len() <= 64 {
+            slot
+        } else {
+            fnv1a64_hex(&slot)
+        })
     }
 }
 
@@ -1598,6 +1724,11 @@ async fn send_handler(
         Some(value @ ("completed" | "failed" | "pending")) => value.to_string(),
         _ => String::new(),
     };
+    // 这一轮结束的时刻（Unix 毫秒）。老插件不带，收尾时按老行为全部发。
+    let ended_at = body
+        .get("endedAt")
+        .and_then(Value::as_u64)
+        .filter(|value| *value > 0);
     let content = NotificationContent::new(
         &instance_id,
         &event_id,
@@ -1607,6 +1738,7 @@ async fn send_handler(
         &workspace_id,
         &category,
         interaction,
+        ended_at,
     );
     // 实时活动收尾先排出去：它按活动自己的令牌走，与「这条通知发给哪几台手机」无关，
     // 也不该被下面那条发送限流挡住 —— App 被系统挂起时，这一刀是它唯一的收尾来源。
@@ -1710,6 +1842,12 @@ async fn send_with_retry(
 /// `pending` 不发：运行中 / 等你处理的本地更新仍由 App 自己推给 ActivityKit。总控只在
 /// 「这条会话结束了」这一刻补一刀，防的是 App 被系统挂起、自己收不了尾。
 ///
+/// 只收「这一轮」：插件带来了 `endedAt` 时，活动起点晚于它（含 5 秒容差）的是同会话里新开的
+/// 活动，不能被一条迟到的旧完成事件收掉。老插件 / 老记录缺任一端仍按原行为发。
+///
+/// 载荷按每个 token 自己的设备与登记信息单独构造：`targetDevice` 用手机设备记录 id，标题、
+/// 品牌、样式、计时都尽量取活动上报时的那一份。
+///
 /// 不落盘、不排队：结束推送是尽力而为，晚到一点就没意义；失败只记日志，不影响 `/push/send`
 /// 已经回出去的 202。
 fn schedule_live_activity_end(
@@ -1723,28 +1861,48 @@ fn schedule_live_activity_end(
     let Some(store) = crate::live_activity_store::global() else {
         return 0;
     };
-    let targets = {
+    let now_ms = now_millis();
+    let deliveries: Vec<(LiveActivityKey, LiveActivityEntry, Value)> = {
         let guard = store.lock().unwrap_or_else(|error| error.into_inner());
         guard.tokens_for(&content.instance_id, device_id, &content.session_id)
+            .into_iter()
+            .filter(|(_, entry)| live_activity_end_is_current(entry, content.ended_at))
+            .map(|(key, entry)| {
+                let payload = build_live_activity_end_payload(
+                    &key.device_id,
+                    &content.title,
+                    &content.body,
+                    &content.session_id,
+                    kind,
+                    &entry,
+                    now_ms / 1000,
+                    now_ms,
+                );
+                (key, entry, payload)
+            })
+            .collect()
     };
-    if targets.is_empty() {
+    if deliveries.is_empty() {
         return 0;
     }
-    let scheduled = targets.len();
-    let payload = build_live_activity_end_payload(
-        &content.instance_id,
-        &content.title,
-        &content.body,
-        &content.session_id,
-        kind,
-        now_secs(),
-    );
+    let scheduled = deliveries.len();
     tokio::spawn(async move {
-        for (key, entry) in targets {
+        for (key, entry, payload) in deliveries {
             deliver_live_activity_end(&store, &key, &entry, &payload).await;
         }
     });
     scheduled
+}
+
+/// 结束事件是不是属于这张活动的这一轮：缺起点、缺结束时刻都按老行为放过；
+/// 两端都有时只收起点不晚于 `endedAt + 5s` 的活动。
+fn live_activity_end_is_current(entry: &LiveActivityEntry, ended_at: Option<u64>) -> bool {
+    match (entry.started_at, ended_at) {
+        (Some(started_at), Some(ended_at)) => {
+            started_at <= ended_at.saturating_add(LIVE_ACTIVITY_ROUND_TOLERANCE_MS)
+        }
+        _ => true,
+    }
 }
 
 /// 给苹果发一条结束推送：抖动重发一次，环境猜错再换另一头试一次。
@@ -2260,7 +2418,7 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
     }
 
     /// 队列化之后一条通知多带两样：顶层 eventId（App 对账）与会话线程；折叠 id 是
-    /// 请求头而不是载荷，按会话 + 事件截到 64 字节。老宿主没有 eventId 时不写空键、也不折叠。
+    /// 请求头而不是载荷，按事件槽折叠。老宿主没有 eventId 时不写空键、也不折叠。
     #[test]
     fn apns_payload_carries_event_id_and_session_thread() {
         let content = NotificationContent::new(
@@ -2272,6 +2430,7 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
             "ws-1",
             "dsh.done",
             None,
+            None,
         );
         let payload = content.apns_payload();
         assert_eq!(payload["eventId"], "evt-1");
@@ -2281,13 +2440,63 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
         assert_eq!(content.collapse_id().as_deref(), Some("sess-9:evt-1"));
 
         let legacy =
-            NotificationContent::new("computer-1", "", "完成", "✓", "sess-9", "", "", None);
+            NotificationContent::new("computer-1", "", "完成", "✓", "sess-9", "", "", None, None);
         let legacy_payload = legacy.apns_payload();
         assert!(legacy_payload.get("eventId").is_none(), "空 eventId 不许写出");
         assert_eq!(legacy.collapse_id(), None, "老宿主不折叠");
 
-        let no_session = NotificationContent::new("computer-1", "", "完成", "✓", "", "", "", None);
+        let no_session =
+            NotificationContent::new("computer-1", "", "完成", "✓", "", "", "", None, None);
         assert_eq!(no_session.collapse_id(), None);
+    }
+
+    /// 折叠 id 按事件槽走：同一轮 completed / failed 共用一个槽、同一张卡的占位 → 真 id
+    /// 共用一个槽，不同轮次 / 不同卡片互不替换；超过苹果 64 字节上限时换成 16 字符短 id。
+    #[test]
+    fn collapse_id_is_per_event_slot_and_bounded() {
+        let session = "s".repeat(44);
+        let content = |event_id: &str| {
+            NotificationContent::new(
+                "computer-1",
+                event_id,
+                "完成",
+                "✓",
+                &session,
+                "",
+                "",
+                None,
+                None,
+            )
+        };
+        let turn_completed = content(&format!("{session}:turn:1:completed"));
+        let turn_failed = content(&format!("{session}:turn:1:failed"));
+        let next_turn = content(&format!("{session}:turn:2:completed"));
+        let completed_id = turn_completed.collapse_id().unwrap();
+        assert_eq!(completed_id, turn_failed.collapse_id().unwrap());
+        assert_ne!(completed_id, next_turn.collapse_id().unwrap());
+        assert!(completed_id.len() <= 64, "苹果限 64 字节");
+
+        let card_slot = format!("{session}:card:rpc-1");
+        let placeholder = content(&format!("{card_slot}:m-1234"));
+        let real = content(&format!("{card_slot}:real-id"));
+        assert_eq!(placeholder.collapse_id().as_deref(), Some(card_slot.as_str()));
+        assert_eq!(placeholder.collapse_id(), real.collapse_id());
+
+        // 卡片槽太长：稳定短 id，同一张卡的占位 / 真 id 仍相同。
+        let long_rpc = "r".repeat(40);
+        let long_slot = format!("{session}:card:{long_rpc}");
+        let long_placeholder = content(&format!("{long_slot}:m-1234"));
+        let long_real = content(&format!("{long_slot}:real-id"));
+        let short = long_placeholder.collapse_id().unwrap();
+        assert_eq!(short.len(), 16);
+        assert!(short.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(short, long_real.collapse_id().unwrap());
+        assert_ne!(
+            short,
+            content(&format!("{session}:card:{}", "x".repeat(40)))
+                .collapse_id()
+                .unwrap()
+        );
     }
 
     /// 每条都要带 `mutable-content`：没有它，App 的通知服务扩展不会被唤起，
@@ -2763,7 +2972,17 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
     #[test]
     fn hms_entry_targets_the_computer_instance() {
         let content =
-            NotificationContent::new("computer-1", "event-1", "完成", "✓", "sess-9", "", "", None);
+            NotificationContent::new(
+                "computer-1",
+                "event-1",
+                "完成",
+                "✓",
+                "sess-9",
+                "",
+                "",
+                None,
+                None,
+            );
         let target = PushEntry {
             token: "phone-token-1".into(),
             platform: "harmony".into(),
@@ -3007,6 +3226,10 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
             "activityId": "act-1",
             "sessionId": "sess-1",
             "token": "la-token",
+            "startedAt": 1_700_000_000_000u64,
+            "brand": "DSH",
+            "style": "{\"tint\":\"#111\"}",
+            "title": "修登录",
         });
         let register = |headers: HeaderMap, body: Value| {
             live_activity_token_handler(State(state.clone()), headers, Json(body))
@@ -3038,6 +3261,10 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].1.token, "la-token");
         assert_eq!(stored[0].1.env, "production", "不带 env 按生产记");
+        assert_eq!(stored[0].1.started_at, Some(1_700_000_000_000));
+        assert_eq!(stored[0].1.brand.as_deref(), Some("DSH"));
+        assert_eq!(stored[0].1.style, Some(json!({ "tint": "#111" })));
+        assert_eq!(stored[0].1.title.as_deref(), Some("修登录"));
 
         // 同一 activityId 再报一次：令牌与环境跟着换，表里不会留两条。
         let mut overwrite = body.clone();
@@ -3057,12 +3284,32 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// 结束推送的载荷形状与 iOS 客户端那张 `ContentState` 对齐：不多不少正好这些键。
+    /// 结束推送的载荷形状与 iOS 客户端那张 `ContentState` 对齐：不多不少正好这些键，
+    /// 身份、样式与计时取这张活动自己的登记。
     #[test]
     fn live_activity_end_payload_matches_the_client_state() {
         let now = 1_700_000_000u64;
-        let payload =
-            build_live_activity_end_payload("computer-1", "修复登录", "✓", "sess-9", "completed", now);
+        let now_ms = now * 1000;
+        let entry = LiveActivityEntry {
+            token: "la-token".into(),
+            session_id: "sess-9".into(),
+            updated_at: now,
+            env: "production".into(),
+            started_at: Some(now_ms - 201_000),
+            brand: Some("DSH".into()),
+            style: Some(json!({ "tint": "#4a9eff" })),
+            title: Some("修复登录".into()),
+        };
+        let payload = build_live_activity_end_payload(
+            "phone-1",
+            "修复登录",
+            "✓",
+            "sess-9",
+            "completed",
+            &entry,
+            now,
+            now_ms,
+        );
         let aps = payload["aps"].as_object().expect("aps 必须是对象");
         assert_eq!(aps["timestamp"], now);
         assert_eq!(aps["event"], "end");
@@ -3088,6 +3335,7 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
             "targetDevice",
             "targetSession",
             "targetTitle",
+            "style",
         ];
         assert_eq!(
             state.len(),
@@ -3100,38 +3348,88 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
         }
         assert_eq!(state["summary"], "修复登录");
         assert_eq!(state["status"], "✓");
-        assert_eq!(state["brand"], "");
+        assert_eq!(state["brand"], "DSH");
         assert_eq!(state["running"], false);
         assert_eq!(state["pending"], false);
         assert_eq!(state["runningCount"], 0);
         assert_eq!(state["pendingCount"], 0);
         assert_eq!(state["finished"], true);
-        assert_eq!(state["elapsed"], "");
+        assert_eq!(state["elapsed"], "3:21", "201 秒要定格成 3:21");
         assert_eq!(state["islandKind"], "done");
         assert_eq!(state["islandWord"], "✓");
         assert_eq!(state["cardPrimary"], "修复登录");
         assert_eq!(state["islandPrimary"], "修复登录");
-        assert_eq!(state["targetDevice"], "computer-1");
+        assert_eq!(state["targetDevice"], "phone-1", "手机设备记录 id，不是电脑实例号");
         assert_eq!(state["targetSession"], "sess-9");
         assert_eq!(state["targetTitle"], "修复登录");
+        assert_eq!(state["style"], json!({ "tint": "#4a9eff" }));
+        assert!(
+            state.get("startedAt").is_none(),
+            "不要写 ActivityKit 的 2001 参考秒"
+        );
 
         // 失败：状态档与那个字换一套；正文有内容时就用正文（失败原因），不退回叉。
-        let failed =
-            build_live_activity_end_payload("computer-1", "修复登录", "", "sess-9", "failed", now);
+        let failed = build_live_activity_end_payload(
+            "phone-1",
+            "修复登录",
+            "",
+            "sess-9",
+            "failed",
+            &entry,
+            now,
+            now_ms,
+        );
         assert_eq!(failed["aps"]["content-state"]["islandKind"], "failed");
         assert_eq!(failed["aps"]["content-state"]["islandWord"], "✗");
         assert_eq!(failed["aps"]["content-state"]["status"], "");
         let with_reason = build_live_activity_end_payload(
-            "computer-1",
+            "phone-1",
             "修复登录",
             "编译失败",
             "sess-9",
             "failed",
+            &entry,
             now,
+            now_ms,
         );
         assert_eq!(with_reason["aps"]["content-state"]["islandKind"], "failed");
         assert_eq!(with_reason["aps"]["content-state"]["islandWord"], "编译失败");
         assert_eq!(with_reason["aps"]["content-state"]["status"], "编译失败");
+    }
+
+    /// 老记录没有起点 / 品牌 / 样式：`elapsed` 写 `0:00` 定格（空串会让客户端继续跑），
+    /// 标题退回结束通知自己的，`style` 整个键不写。
+    #[test]
+    fn live_activity_end_payload_without_metadata_still_freezes() {
+        let now = 1_700_000_000u64;
+        let entry = LiveActivityEntry {
+            token: "la-token".into(),
+            session_id: "sess-9".into(),
+            updated_at: now,
+            env: "production".into(),
+            started_at: None,
+            brand: None,
+            style: None,
+            title: None,
+        };
+        let payload = build_live_activity_end_payload(
+            "phone-1",
+            "完成",
+            "✓",
+            "sess-9",
+            "completed",
+            &entry,
+            now,
+            now * 1000,
+        );
+        let state = &payload["aps"]["content-state"];
+        assert_eq!(state["elapsed"], "0:00");
+        assert_eq!(state["brand"], "");
+        assert_eq!(state["targetTitle"], "完成");
+        assert!(state.get("style").is_none(), "不是对象就不写 style");
+        // 超过一小时按 h:mm:ss。
+        assert_eq!(elapsed_text(Some(1_000), 1_000 + 3_721_000), "1:02:01");
+        assert_eq!(elapsed_text(Some(1_000), 1_000 + 65_000), "1:05");
     }
 
     /// 苹果对活动推送挑得很死：topic 带后缀、push-type 是 liveactivity、priority 10、带过期时刻。
@@ -3152,9 +3450,17 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
         assert_eq!(value("apns-priority"), Some("10"));
         assert_eq!(value("apns-expiration"), Some("1700000300"));
         // 普通通知那套头不许被活动推送改掉。
-        let alert = alert_headers("com.dsh.mobile");
+        let alert = alert_headers("com.dsh.mobile", 1_700_000_000);
         assert_eq!(alert[0].1, "com.dsh.mobile");
         assert_eq!(alert[1].1, "alert");
+        assert_eq!(
+            alert
+                .iter()
+                .find(|(key, _)| *key == "apns-expiration")
+                .map(|(_, value)| value.as_str()),
+            Some("1700000900"),
+            "普通提醒离线保留 15 分钟"
+        );
     }
 
     /// 结束推送的收尾：换环境成功就改记；苹果说不认这枚令牌就按值摘掉。
@@ -3172,6 +3478,10 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
             session_id: "sess-1".into(),
             updated_at: now_secs(),
             env: "production".into(),
+            started_at: None,
+            brand: None,
+            style: None,
+            title: None,
         };
         store
             .lock()
@@ -3239,6 +3549,10 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
             session_id: "sess-1".into(),
             updated_at: now_secs(),
             env: "production".into(),
+            started_at: None,
+            brand: None,
+            style: None,
+            title: None,
         };
         store
             .lock()
@@ -3247,7 +3561,7 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
             .unwrap();
 
         let content =
-            NotificationContent::new(&instance, "evt-1", "完成", "✓", "sess-1", "", "", None);
+            NotificationContent::new(&instance, "evt-1", "完成", "✓", "sess-1", "", "", None, None);
         // pending：运行中 / 等你处理的本地更新仍由 App 做，总控不发。
         assert_eq!(schedule_live_activity_end(&content, "", "pending"), 0);
         // 认不出的 kind 也不发。
@@ -3255,7 +3569,7 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
         // 别的设备、别的会话都不命中。
         assert_eq!(schedule_live_activity_end(&content, "phone-2", "completed"), 0);
         let other_session =
-            NotificationContent::new(&instance, "evt-1", "完成", "✓", "sess-2", "", "", None);
+            NotificationContent::new(&instance, "evt-1", "完成", "✓", "sess-2", "", "", None, None);
         assert_eq!(
             schedule_live_activity_end(&other_session, "", "completed"),
             0
@@ -3266,10 +3580,106 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
 
         // 没上报过活动的实例：一条都不排。
         let stranger =
-            NotificationContent::new("inst-none", "evt-1", "完成", "✓", "sess-1", "", "", None);
+            NotificationContent::new("inst-none", "evt-1", "完成", "✓", "sess-1", "", "", None, None);
         assert_eq!(
             schedule_live_activity_end(&stranger, "", "completed"),
             0
         );
+    }
+
+    /// 结束推送只收「这一轮」：同会话新开的活动的起点晚于旧完成事件的 endedAt 时不发；
+    /// 这一轮自己的结束照发。老记录没有起点，仍按原行为发。
+    #[tokio::test]
+    async fn live_activity_end_skips_a_stale_completion_for_the_next_activity() {
+        let store = live_activity_store();
+        let now_ms = now_millis();
+        let now = now_secs();
+        let instance = format!("inst-{}", uuid::Uuid::new_v4());
+        let key = LiveActivityKey {
+            instance_id: instance.clone(),
+            device_id: "phone-1".into(),
+            activity_id: "act-new".into(),
+        };
+        let entry = LiveActivityEntry {
+            token: "la-token-new".into(),
+            session_id: "sess-1".into(),
+            updated_at: now,
+            env: "production".into(),
+            started_at: Some(now_ms),
+            brand: None,
+            style: None,
+            title: None,
+        };
+        store
+            .lock()
+            .unwrap()
+            .record(&key, &entry, entry.updated_at)
+            .unwrap();
+
+        let end_at = |ended_at: Option<u64>| {
+            NotificationContent::new(
+                &instance,
+                "evt-old",
+                "完成",
+                "✓",
+                "sess-1",
+                "",
+                "",
+                None,
+                ended_at,
+            )
+        };
+        // 一分钟前结束的旧一轮：新活动起点在它之后，不能被收掉。
+        assert_eq!(
+            schedule_live_activity_end(&end_at(Some(now_ms - 60_000)), "", "completed"),
+            0
+        );
+        // 这一轮自己的结束（endedAt 与起点同拍）正常发。
+        assert_eq!(
+            schedule_live_activity_end(&end_at(Some(now_ms)), "", "completed"),
+            1
+        );
+
+        // 老记录没有 started_at：带 endedAt 也按原行为发。
+        let legacy_instance = format!("inst-{}", uuid::Uuid::new_v4());
+        let legacy_key = LiveActivityKey {
+            instance_id: legacy_instance.clone(),
+            device_id: "phone-1".into(),
+            activity_id: "act-legacy".into(),
+        };
+        let legacy = LiveActivityEntry {
+            token: "la-token-legacy".into(),
+            session_id: "sess-1".into(),
+            updated_at: now,
+            env: "production".into(),
+            started_at: None,
+            brand: None,
+            style: None,
+            title: None,
+        };
+        store
+            .lock()
+            .unwrap()
+            .record(&legacy_key, &legacy, legacy.updated_at)
+            .unwrap();
+        let legacy_content = NotificationContent::new(
+            &legacy_instance,
+            "evt-old",
+            "完成",
+            "✓",
+            "sess-1",
+            "",
+            "",
+            None,
+            Some(now_ms - 60_000),
+        );
+        assert_eq!(
+            schedule_live_activity_end(&legacy_content, "", "completed"),
+            1
+        );
+
+        // 5 秒容差边界：正好 5000ms 算这一轮，多 1ms 就不算。
+        assert!(live_activity_end_is_current(&entry, Some(now_ms - 5_000)));
+        assert!(!live_activity_end_is_current(&entry, Some(now_ms - 5_001)));
     }
 }
