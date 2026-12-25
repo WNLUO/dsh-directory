@@ -37,6 +37,9 @@ cargo run --release
 | `BIND` | 监听地址 | `0.0.0.0:8787` |
 | `TOKEN_STORE_PATH` | 设备令牌日志路径；目录须可写，现有文件读取失败则拒绝启动 | `data/tokens.jsonl` |
 | `PUSH_STORE_PATH` | 推送令牌日志路径；同样写不了就拒绝启动 | `data/push-tokens.jsonl` |
+| `PUSH_QUEUE_PATH` | 推送持久队列；打不开就拒绝启动 | `data/push-queue.jsonl` |
+| `PUSH_QUEUE_MAX` | 推送队列最多保留多少条未发项 | `10000` |
+| `PUSH_QUEUE_TTL_SECS` | 未发项最长保留时间（秒） | `86400` |
 | `MAX_DEVICES` | 设备记录总量上限 | `100000` |
 | `MAX_TOKENS` | 设备令牌记录总量上限（超出按最久未注册淘汰） | `200000` |
 | `MAX_PUSH_TOKENS` | 推送令牌记录总量上限（超出按最久未更新淘汰） | `200000` |
@@ -145,18 +148,23 @@ APP  → 总控   { "type": "ask" }
 | 入口 | 谁打 | 正文 |
 | --- | --- | --- |
 | `POST /push/token` | APP | `{deviceId, token, platform?, env?}`：这台手机在这台电脑上的推送令牌；`platform` 为 `ios`（缺省）或 `harmony` |
-| `POST /push/send` | 插件 | `{title, body?, sessionId?, category?, interaction?}`：一条要发的通知 |
+| `POST /push/send` | 插件 | `{eventId?, title, body?, sessionId?, workspaceId?, kind?, category?, interaction?, deviceId?}`：一条要发的通知 |
 
 - `/push/token` 只认**读令牌**（`verify_read_token`）。写令牌能改设备地址、能发通知，不拿来
   登记推送令牌；拿写令牌打这个口会 403。APP 会话里暂时只有写令牌时应当等心跳 / 重连把读令牌
   带上来再报，不要退回写令牌重试。
 - 令牌按 `(instanceId, deviceId)` 存一份，**不随设备断线删除**；同一台电脑可以有多台手机。
 - `POST /push/send` 推给该实例登记过的**全部**手机，触发点仍是宿主（任务收尾、审批 / 提问卡）。
-  响应只说「收到几条目标」，真正的发送在后台跑；每实例限一分钟 60 条、突发 20 条。
+  目标先写进持久队列再回 202（`{ok:true, targets, queued, duplicates, evicted}`），后台 worker
+  按退避重试；每实例限一分钟 60 条、突发 20 条。没有目标时回 200。
+- `eventId` 是跨请求幂等键：同一事件对同一台手机只入队一次；没有 `eventId` 的老宿主保持
+  “每条都入队”的旧行为。同一个 eventId 只代表同一份内容，卡片占位 approvalId → 真 id 必须换
+  eventId。队列项默认 24 小时过期，超过条数上限时淘汰最老的并写日志。
 - 平台分派：`ios` 走 APNs，`harmony` 走华为 Push Kit **V3**（`v3/{projectId}/messages:send`）；
   标题 / 正文 / 会话来自同一份内容。
 - APNs 载荷与中转时代一致：`aps.alert` + `sound`，`category` 决定通知栏按钮，`interaction` 原样进
-  顶层 `dshInteraction`。超 3800 字节先丢交互数据、再丢类别、最后截正文。
+  顶层 `dshInteraction`；有 `eventId` 时顶层再带 `eventId`，`aps.thread-id` 按会话分组，
+  `apns-collapse-id` 按会话 + 事件折叠。超 3800 字节先丢交互数据、再丢类别、最后截正文。
 - 环境：`env` 缺省按生产记。真发时苹果回 `BadDeviceToken` 就换另一个端点（沙盒 / 生产）再试一次，
   成功就改记这台设备的环境——开发者拿手机自测不用手工切。`410 Unregistered` 直接摘掉令牌。
 - 鸿蒙用服务账号私钥签 PS256 JWT 作 Bearer，打 V3 接口；入口信息放在
@@ -171,9 +179,9 @@ APP  → 总控   { "type": "ask" }
   「推送服务 → 配置 → 自分类权益」里实际申请并通过的类目逐字一致，否则华为会归到资讯营销类，
   受单设备每日 2 / 5 条频控。**本项目 AGC 侧是否已申请 `WORK` 尚未确认。**
 - 推送令牌与设备令牌一样落盘，重启后继续用；推送服务说令牌失效时才删。
-- 发送失败只记日志、不新增落盘计数；日志行带 `kind=`（`invalid-token` / `unregistered` /
-  `throttled` / `server` / `network` / `auth` / `payload` / `params` / `rights` / `rejected`），
-  按它聚合就是各原因的失败计数。
+- 发送失败按队列退避重排；永久失败 / 令牌失效才删并记日志。日志行带 `kind=`（`invalid-token` /
+  `unregistered` / `throttled` / `server` / `network` / `auth` / `payload` / `params` / `rights` /
+  `rejected`），按它聚合就是各原因的失败计数。
 
 **苹果这把密钥是全项目唯一的苹果凭据**：`.p8` 不过期、能推该团队全部 App，别提交进仓库，放
 `dsh-directory.env` 或服务器上的一个 600 文件里。鸿蒙的服务账号 JSON 同样只放服务器本地，
@@ -215,7 +223,8 @@ APP  → 总控   { "type": "ask" }
   `dsh-directory` 常驻，只听 `127.0.0.1:8787`（不对公网暴露）。
 - 配置：`/opt/dsh-directory/dsh-directory.env`（`BIND` 等环境覆盖，权限 600，不入库）。
 - 令牌：systemd 单元通过 `StateDirectory` 创建 `/var/lib/dsh-directory`（服务用户可写、目录 700），
-  `TOKEN_STORE_PATH=/var/lib/dsh-directory/tokens.jsonl`、`PUSH_STORE_PATH=/var/lib/dsh-directory/push-tokens.jsonl`；
+  `TOKEN_STORE_PATH=/var/lib/dsh-directory/tokens.jsonl`、`PUSH_STORE_PATH=/var/lib/dsh-directory/push-tokens.jsonl`、
+  `PUSH_QUEUE_PATH=/var/lib/dsh-directory/push-queue.jsonl`；
   新文件权限 600。更新二进制或重启服务须保留该目录，并纳入备份；不把令牌文件放进源码或发布包。
   容器部署须给该路径挂持久卷。
 - 入口：宝塔站点伪静态里加一段反代，把 `https://ai-hub.wnluo.com/findme/` 转到本机后端，

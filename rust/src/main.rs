@@ -1,3 +1,4 @@
+// 本次改动：启动持久推送队列并拉起后台重试 worker。
 // 本次改动：定时清理按 IP 连接限流的过期计数桶。
 //! 总控入口：加载持久令牌，启动只在内存保留在线地址的目录服务，并挂上离线推送。
 //!
@@ -9,6 +10,7 @@
 
 mod model;
 mod push;
+mod push_queue;
 mod push_store;
 mod state;
 mod token_store;
@@ -42,6 +44,12 @@ async fn main() {
         }
     };
     push::init_from_env();
+    // 推送队列和令牌日志同一口径：打不开就拒绝启动。已经落盘的待发项必须能在重启后接着发。
+    if let Err(error) = push_queue::init_from_env() {
+        eprintln!("dsh-directory: open push queue failed: {error}");
+        std::process::exit(1);
+    }
+    push::spawn_queue_worker(state.clone());
 
     // 定期清理长期无活动的「未授权注册失败」IP 额度桶，防止被轮换 IP 撑大内存。
     {

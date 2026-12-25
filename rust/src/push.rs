@@ -1,3 +1,4 @@
+// 本次改动：发送口改为持久队列（eventId 幂等、跨重启重试），APNs 载荷与头带 eventId / 会话线程。
 // 本次改动：HMS 用例改走发送路径的载荷装配，入口身份只从已认证的实例号来，不再手搓一条内容。
 // 本次改动：鸿蒙载荷的入口 `device` 填电脑实例号（点通知落回那台电脑），不再填手机安装号。
 // 本次改动：推送按平台分派，登记口规范化平台，并新增鸿蒙 HMS Push Kit 发送。
@@ -26,8 +27,9 @@
 //! 登记时没带环境就按生产记；真发的时候若苹果回 `BadDeviceToken`，换另一个端点再试一次，
 //! 成功就把这台设备的环境改记成那一头——开发者拿手机自测不用手工切环境。
 //!
-//! 刻意不做的事：不重试（苹果没收到就等下一次提醒；推送是增强不是唯一通道），只在令牌
-//! 永久失效时摘掉那条记录。reqwest 的连接池负责复用连接。
+//! 重试分两层：每个目标当场再试一次抖动（1 秒后），更长跨度的失败交给持久队列
+//! （`push_queue.rs`）按退避重排，进程重启也接着发；只有令牌永久失效才摘掉那条记录。
+//! reqwest 的连接池负责复用连接。
 //!
 //! 总控在这里能看到通知文字（会话名、审批摘要、提问原文）——苹果那边必须收到明文，谁发推送
 //! 谁就得看见内容。地址那部分仍然是密文，总控照样解不开。
@@ -51,6 +53,7 @@ use ring::signature::{RsaKeyPair, RSA_PSS_SHA256};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::push_queue::{NewPush, QueuedPush};
 use crate::push_store::PushEntry;
 use crate::state::{now_secs, persist_push_token, AppState};
 
@@ -69,6 +72,10 @@ const TOKEN_REG_BURST: f64 = 20.0;
 const TOKEN_BUCKET_IDLE: Duration = Duration::from_secs(600);
 /// 设备号截到这个字节数：够放真实设备 id，又不让超长串占内存与磁盘。
 const MAX_DEVICE_ID_BYTES: usize = 128;
+/// 事件号同样截断：幂等键要进日志，不能被超长串撑大。
+const MAX_EVENT_ID_BYTES: usize = 128;
+/// 通知线程号是会话的另一份拷贝：正常会话号远小于这个数，截一下免得挤占 4KB 载荷预算。
+const MAX_THREAD_ID_BYTES: usize = 128;
 
 struct TokenBucket {
     tokens: f64,
@@ -445,16 +452,29 @@ impl ApnsClient {
     }
 
     /// 发一条推送。失败交给调用方记日志；推送是增强通道，不影响地址目录。
-    pub async fn send(&self, token: &str, env: &str, payload: &Value) -> Result<(), SendError> {
+    ///
+    /// `collapse_id` 填 `apns-collapse-id`（苹果限 64 字节）：同一事件重投时替换旧通知，
+    /// 不会在通知栏堆两条。
+    pub async fn send(
+        &self,
+        token: &str,
+        env: &str,
+        payload: &Value,
+        collapse_id: Option<&str>,
+    ) -> Result<(), SendError> {
         let jwt = self.cached_jwt();
-        let response = self
+        let mut request = self
             .http
             .post(format!("{}/3/device/{}", endpoint(env), token))
             .header(header::AUTHORIZATION, format!("bearer {jwt}"))
             // 令牌鉴权必须自带 topic（App 的 bundle id），否则苹果回 MissingTopic。
             .header("apns-topic", self.config.topic.as_str())
             .header("apns-push-type", "alert")
-            .header("apns-priority", "10")
+            .header("apns-priority", "10");
+        if let Some(collapse_id) = collapse_id.filter(|value| !value.is_empty()) {
+            request = request.header("apns-collapse-id", collapse_id);
+        }
+        let response = request
             .json(payload)
             .send()
             .await
@@ -1200,6 +1220,7 @@ async fn token_delete_handler(
 /// 一条通知的内容。苹果与鸿蒙从这一份取标题 / 正文 / 会话，不各判一次业务。
 struct NotificationContent {
     instance_id: String,
+    event_id: String,
     title: String,
     body: String,
     session_id: String,
@@ -1213,6 +1234,7 @@ impl NotificationContent {
     /// 别的地方不要另拼。
     fn new(
         instance_id: &str,
+        event_id: &str,
         title: &str,
         body: &str,
         session_id: &str,
@@ -1222,6 +1244,7 @@ impl NotificationContent {
     ) -> Self {
         Self {
             instance_id: instance_id.to_string(),
+            event_id: event_id.to_string(),
             title: title.to_string(),
             body: body.to_string(),
             session_id: session_id.to_string(),
@@ -1229,6 +1252,20 @@ impl NotificationContent {
             category: category.to_string(),
             interaction,
         }
+    }
+
+    /// 队列项重建同一条内容：发送时再按当前登记装配载荷，令牌 / 平台中途换了也跟得上。
+    fn from_queued(item: &QueuedPush) -> Self {
+        Self::new(
+            &item.instance_id,
+            &item.event_id,
+            &item.title,
+            &item.body,
+            &item.session_id,
+            &item.workspace_id,
+            &item.category,
+            item.interaction.clone(),
+        )
     }
 
     fn apns_payload(&self) -> Value {
@@ -1243,6 +1280,14 @@ impl NotificationContent {
         if !self.workspace_id.is_empty() {
             payload["workspaceId"] = json!(self.workspace_id);
         }
+        if !self.event_id.is_empty() {
+            // 顶层保留：App 的去重 / 回执按事件号对账，不能只藏在 aps 里。
+            payload["eventId"] = json!(self.event_id);
+        }
+        if !self.session_id.is_empty() {
+            // 同一会话的通知归到一组，通知栏按会话折叠而不是按 App 堆成一列。
+            payload["aps"]["thread-id"] = json!(byte_prefix(&self.session_id, MAX_THREAD_ID_BYTES));
+        }
         fit_payload(&mut payload);
         payload
     }
@@ -1256,6 +1301,22 @@ impl NotificationContent {
             &self.session_id,
             hms_category(),
         )
+    }
+
+    /// `apns-collapse-id`：会话 + 事件，截到苹果的 64 字节上限。
+    ///
+    /// 没有 `eventId` 的老宿主不设这个头：折叠是「同一事件重投替换」，不是把同一会话里的
+    /// 完成提醒和待处理卡互相顶掉；老行为保持通知各自堆叠。
+    fn collapse_id(&self) -> Option<String> {
+        if self.event_id.is_empty() {
+            return None;
+        }
+        let raw = if self.session_id.is_empty() {
+            self.event_id.clone()
+        } else {
+            format!("{}:{}", self.session_id, self.event_id)
+        };
+        Some(byte_prefix(&raw, 64).to_string())
     }
 }
 
@@ -1280,10 +1341,13 @@ fn deliveries_for(
 }
 
 /// `POST /push/send`：插件在任务收尾 / 待处理卡片出现时打这里。正文
-/// `{title, body?, sessionId?, pushKind?, category?, interaction?, deviceId?}`。
+/// `{eventId?, title, body?, sessionId?, workspaceId?, kind?, category?, interaction?, deviceId?}`。
 ///
-/// `deviceId` 留空 = 推给这台实例登记过的全部手机。响应只说明「收到几条目标」，
-/// 真正的发送在后台跑：苹果那边的时延不该让宿主等。
+/// `deviceId` 留空 = 推给这台实例登记过的全部手机。`eventId` 是跨请求幂等键：同一个事件对
+/// 同一台手机只入队一次；老宿主不带就按老行为每条各算一条。
+///
+/// 回 202 表示「目标已写进持久队列」，不表示已经发到苹果 / 华为。真正的发送由后台 worker
+/// 按退避重试；宿主拿到 202 就可以记自己的去重账。
 async fn send_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1305,6 +1369,13 @@ async fn send_handler(
             json!({ "ok": false, "error": "title is required" }),
         );
     }
+    // 事件号是队列的幂等键：同一事件对同一台设备只发一次。老宿主不带就保持老行为（不去重）。
+    let event_id = body
+        .get("eventId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let event_id = byte_prefix(event_id, MAX_EVENT_ID_BYTES).to_string();
     let device_id = body
         .get("deviceId")
         .and_then(Value::as_str)
@@ -1350,10 +1421,14 @@ async fn send_handler(
     drop(inner);
 
     if targets.is_empty() {
-        return reply(StatusCode::OK, json!({ "ok": true, "targets": 0 }));
+        return reply(
+            StatusCode::OK,
+            json!({ "ok": true, "targets": 0, "queued": 0, "duplicates": 0 }),
+        );
     }
     let content = NotificationContent::new(
         &instance_id,
+        &event_id,
         &title,
         body.get("body").and_then(Value::as_str).unwrap_or(""),
         &session_id,
@@ -1362,13 +1437,50 @@ async fn send_handler(
         interaction,
     );
     let targets_len = targets.len();
-    let task_state = state.clone();
-    tokio::spawn(async move {
-        dispatch(&task_state, content, targets).await;
-    });
+    let pushes: Vec<NewPush> = targets
+        .iter()
+        .map(|(device_id, _)| NewPush {
+            instance_id: content.instance_id.clone(),
+            event_id: content.event_id.clone(),
+            device_id: device_id.clone(),
+            title: content.title.clone(),
+            body: content.body.clone(),
+            session_id: content.session_id.clone(),
+            workspace_id: content.workspace_id.clone(),
+            category: content.category.clone(),
+            interaction: content.interaction.clone(),
+        })
+        .collect();
+    let Some(queue) = crate::push_queue::global() else {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "ok": false, "error": "push queue unavailable" }),
+        );
+    };
+    let report = {
+        let mut guard = queue.lock().unwrap_or_else(|error| error.into_inner());
+        guard.enqueue(pushes, now_secs())
+    };
+    let report = match report {
+        Ok(report) => report,
+        Err(error) => {
+            eprintln!("push queue: enqueue failed: {error}");
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "ok": false, "error": "push queue unavailable" }),
+            );
+        }
+    };
+    // 202 的含义是「已经落盘排队」，不是「已经发出」：真正的发送由 worker 在后台重试。
     reply(
-        StatusCode::OK,
-        json!({ "ok": true, "targets": targets_len }),
+        StatusCode::ACCEPTED,
+        json!({
+            "ok": true,
+            "targets": targets_len,
+            "queued": report.queued,
+            "duplicates": report.duplicates,
+            "evicted": report.evicted,
+        }),
     )
 }
 
@@ -1385,11 +1497,12 @@ async fn send_with_retry(
     token: &str,
     env: &str,
     payload: &Value,
+    collapse_id: Option<&str>,
 ) -> Result<(), SendError> {
-    match client.send(token, env, payload).await {
+    match client.send(token, env, payload, collapse_id).await {
         Err(error) if error.retryable => {
             tokio::time::sleep(SEND_RETRY_DELAY).await;
-            client.send(token, env, payload).await
+            client.send(token, env, payload, collapse_id).await
         }
         other => other,
     }
@@ -1401,69 +1514,227 @@ async fn forget_token(state: &AppState, instance_id: &str, device_id: &str, toke
     inner.delete_push_token_if_matches(instance_id, device_id, token);
 }
 
-/// 逐台按平台分派：ios 走 APNs，harmony 走 HMS；内容来自同一份 `NotificationContent`。
-async fn dispatch(state: &AppState, content: NotificationContent, targets: Vec<(String, PushEntry)>) {
-    let deliveries = deliveries_for(&content, targets);
-    let instance_id = content.instance_id.as_str();
-    for (device_id, entry, payload) in deliveries {
-        if entry.platform == "harmony" {
-            let Some(client) = hms_client() else {
-                continue;
-            };
-            match send_hms_with_retry(&client, &entry.token, &payload).await {
-                Ok(()) => {}
-                Err(error) => {
-                    if error.invalid_token {
-                        forget_token(state, instance_id, &device_id, &entry.token).await;
-                    }
+/// 令牌刚发出去就失效时，看这台手机是不是已经报过一枚新的：有就重排一次，别把这条丢掉。
+async fn token_was_replaced(
+    state: &AppState,
+    instance_id: &str,
+    device_id: &str,
+    old_token: &str,
+) -> bool {
+    let inner = state.inner.read().await;
+    inner
+        .push_tokens
+        .get(&(instance_id.to_string(), device_id.to_string()))
+        .map(|entry| entry.token != old_token)
+        .unwrap_or(false)
+}
+
+/// 队列每拍最多取多少条：一次网络抖动不该把整条队列都堵在同一个循环里。
+const QUEUE_DRAIN_BATCH: usize = 20;
+/// 可重试失败的退避起点与上限。上限压住 15 分钟，保证 24 小时 TTL 内还在试。
+const QUEUE_RETRY_BASE_SECS: u64 = 5;
+const QUEUE_RETRY_MAX_SECS: u64 = 900;
+
+fn retry_delay_secs(attempts: u32) -> u64 {
+    let shift = attempts.saturating_sub(1).min(10);
+    QUEUE_RETRY_BASE_SECS
+        .saturating_mul(1u64 << shift)
+        .min(QUEUE_RETRY_MAX_SECS)
+}
+
+enum DeliveryOutcome {
+    Sent,
+    Retry(&'static str),
+    Dropped(&'static str),
+}
+
+/// 后台 worker：每秒取一批到期的队列项，逐条发。网络请求全在队列锁与全局状态写锁之外。
+pub fn spawn_queue_worker(state: AppState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            drain_queue_once(&state).await;
+        }
+    });
+}
+
+async fn drain_queue_once(state: &AppState) {
+    let Some(queue) = crate::push_queue::global() else {
+        return;
+    };
+    let now = now_secs();
+    let due = {
+        let mut guard = queue.lock().unwrap_or_else(|error| error.into_inner());
+        if let Err(error) = guard.expire(now) {
+            eprintln!("push queue: expire failed: {error}");
+        }
+        guard.due(now, QUEUE_DRAIN_BATCH)
+    };
+    for (key, item) in due {
+        match deliver_queued(state, &item).await {
+            DeliveryOutcome::Sent => {
+                let mut guard = queue.lock().unwrap_or_else(|error| error.into_inner());
+                if let Err(error) = guard.settle_done(&key, now_secs(), "sent") {
                     eprintln!(
-                        "push: hms send failed instance={instance_id} device={device_id} kind={} reason={error}",
-                        error.kind()
+                        "push queue: sent but removal write failed instance={} device={} event={:?}: {error}",
+                        item.instance_id, item.device_id, item.event_id
                     );
                 }
             }
-            continue;
-        }
-
-        let Some(client) = apns_client() else {
-            continue;
-        };
-        let outcome = match send_with_retry(&client, &entry.token, &entry.env, &payload).await {
-            Ok(()) => Ok(()),
-            // 环境猜错（开发版令牌打到生产入口）就换另一头再试一次，成功就改记。
-            // 410 是令牌注销了，换环境也一样，直接摘。
-            Err(error) if error.invalid_token && !error.unregistered => {
-                let other = other_env(&entry.env);
-                match send_with_retry(&client, &entry.token, other, &payload).await {
-                    Ok(()) => {
-                        let mut inner = state.inner.write().await;
-                        if let Err(store_error) = inner.set_push_env(
-                            instance_id,
-                            &device_id,
-                            &entry.token,
-                            other,
-                            &state.limits,
-                        ) {
-                            eprintln!("push store: env update failed: {store_error}");
-                        }
-                        continue;
-                    }
-                    // 换环境这一发才是「这枚令牌还有没有用」的最终答案。
-                    // 把第一次的结果当结论的话，换环境只是因为超时失败，也会把一枚
-                    // 有效令牌摘掉 —— 摘错了要等用户下次冷启动重报才补回来。
-                    Err(second) => Err(second),
+            DeliveryOutcome::Retry(reason) => {
+                let attempts = item.attempts.saturating_add(1);
+                let delay = retry_delay_secs(attempts);
+                eprintln!(
+                    "push queue: retry instance={} device={} event={:?} attempts={attempts} after={delay}s reason={reason}",
+                    item.instance_id, item.device_id, item.event_id
+                );
+                let mut guard = queue.lock().unwrap_or_else(|error| error.into_inner());
+                if let Err(error) =
+                    guard.settle_retry(&key, now_secs(), Duration::from_secs(delay))
+                {
+                    eprintln!(
+                        "push queue: retry write failed instance={} device={} event={:?}: {error}",
+                        item.instance_id, item.device_id, item.event_id
+                    );
                 }
             }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = outcome {
-            if error.invalid_token {
-                forget_token(state, instance_id, &device_id, &entry.token).await;
+            DeliveryOutcome::Dropped(reason) => {
+                let mut guard = queue.lock().unwrap_or_else(|error| error.into_inner());
+                if let Err(error) = guard.settle_done(&key, now_secs(), reason) {
+                    eprintln!(
+                        "push queue: drop write failed instance={} device={} event={:?} reason={reason}: {error}",
+                        item.instance_id, item.device_id, item.event_id
+                    );
+                }
             }
+        }
+    }
+}
+
+/// 按当前登记把一条队列项发出去。返回「成功 / 可重试 / 永久失败」，由 worker 决定删还是重排。
+///
+/// 发送前重新读一次令牌：入队后手机可能上报过新令牌，不能拿旧令牌把这条推到失效。
+async fn deliver_queued(state: &AppState, item: &QueuedPush) -> DeliveryOutcome {
+    let entry = {
+        let inner = state.inner.read().await;
+        inner
+            .push_tokens
+            .get(&(item.instance_id.clone(), item.device_id.clone()))
+            .cloned()
+    };
+    let Some(entry) = entry else {
+        return DeliveryOutcome::Dropped("token-missing");
+    };
+    let content = NotificationContent::from_queued(item);
+    let deliveries = deliveries_for(&content, vec![(item.device_id.clone(), entry)]);
+    let Some((_, entry, payload)) = deliveries.into_iter().next() else {
+        return DeliveryOutcome::Dropped("token-missing");
+    };
+
+    if entry.platform == "harmony" {
+        let Some(client) = hms_client() else {
+            return DeliveryOutcome::Dropped("hms-disabled");
+        };
+        return match send_hms_with_retry(&client, &entry.token, &payload).await {
+            Ok(()) => DeliveryOutcome::Sent,
+            Err(error) => {
+                if error.invalid_token {
+                    forget_token(state, &item.instance_id, &item.device_id, &entry.token).await;
+                    if token_was_replaced(
+                        state,
+                        &item.instance_id,
+                        &item.device_id,
+                        &entry.token,
+                    )
+                    .await
+                    {
+                        return DeliveryOutcome::Retry("token-replaced");
+                    }
+                }
+                let kind = error.kind();
+                eprintln!(
+                    "push: hms queue send failed instance={} device={} event={:?} kind={kind} reason={error}",
+                    item.instance_id, item.device_id, item.event_id
+                );
+                if error.retryable {
+                    DeliveryOutcome::Retry(kind)
+                } else {
+                    DeliveryOutcome::Dropped(kind)
+                }
+            }
+        };
+    }
+
+    let Some(client) = apns_client() else {
+        return DeliveryOutcome::Dropped("apns-disabled");
+    };
+    let collapse = content.collapse_id();
+    let outcome = match send_with_retry(
+        &client,
+        &entry.token,
+        &entry.env,
+        &payload,
+        collapse.as_deref(),
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        // 环境猜错（开发版令牌打到生产入口）就换另一头再试一次，成功就改记。
+        // 410 是令牌注销了，换环境也一样，直接摘。
+        Err(error) if error.invalid_token && !error.unregistered => {
+            let other = other_env(&entry.env);
+            match send_with_retry(
+                &client,
+                &entry.token,
+                other,
+                &payload,
+                collapse.as_deref(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    let mut inner = state.inner.write().await;
+                    if let Err(store_error) = inner.set_push_env(
+                        &item.instance_id,
+                        &item.device_id,
+                        &entry.token,
+                        other,
+                        &state.limits,
+                    ) {
+                        eprintln!("push store: env update failed: {store_error}");
+                    }
+                    return DeliveryOutcome::Sent;
+                }
+                // 换环境这一发才是「这枚令牌还有没有用」的最终答案。
+                // 把第一次的结果当结论的话，换环境只是因为超时失败，也会把一枚
+                // 有效令牌摘掉 —— 摘错了要等用户下次冷启动重报才补回来。
+                Err(second) => Err(second),
+            }
+        }
+        Err(error) => Err(error),
+    };
+    match outcome {
+        Ok(()) => DeliveryOutcome::Sent,
+        Err(error) => {
+            if error.invalid_token {
+                forget_token(state, &item.instance_id, &item.device_id, &entry.token).await;
+                if token_was_replaced(state, &item.instance_id, &item.device_id, &entry.token).await
+                {
+                    return DeliveryOutcome::Retry("token-replaced");
+                }
+            }
+            let kind = error.kind();
             eprintln!(
-                "push: send failed instance={instance_id} device={device_id} kind={} reason={error}",
-                error.kind()
+                "push: queue send failed instance={} device={} event={:?} kind={kind} reason={error}",
+                item.instance_id, item.device_id, item.event_id
             );
+            if error.retryable {
+                DeliveryOutcome::Retry(kind)
+            } else {
+                DeliveryOutcome::Dropped(kind)
+            }
         }
     }
 }
@@ -1644,6 +1915,37 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
         assert_eq!(payload["aps"]["alert"]["title"], "完成");
         assert_eq!(payload["sessionId"], "sess-9");
         assert_eq!(payload["instanceId"], "inst-1");
+    }
+
+    /// 队列化之后一条通知多带两样：顶层 eventId（App 对账）与会话线程；折叠 id 是
+    /// 请求头而不是载荷，按会话 + 事件截到 64 字节。老宿主没有 eventId 时不写空键、也不折叠。
+    #[test]
+    fn apns_payload_carries_event_id_and_session_thread() {
+        let content = NotificationContent::new(
+            "computer-1",
+            "evt-1",
+            "完成",
+            "✓",
+            "sess-9",
+            "ws-1",
+            "dsh.done",
+            None,
+        );
+        let payload = content.apns_payload();
+        assert_eq!(payload["eventId"], "evt-1");
+        assert_eq!(payload["aps"]["thread-id"], "sess-9");
+        assert_eq!(payload["sessionId"], "sess-9");
+        assert_eq!(payload["workspaceId"], "ws-1");
+        assert_eq!(content.collapse_id().as_deref(), Some("sess-9:evt-1"));
+
+        let legacy =
+            NotificationContent::new("computer-1", "", "完成", "✓", "sess-9", "", "", None);
+        let legacy_payload = legacy.apns_payload();
+        assert!(legacy_payload.get("eventId").is_none(), "空 eventId 不许写出");
+        assert_eq!(legacy.collapse_id(), None, "老宿主不折叠");
+
+        let no_session = NotificationContent::new("computer-1", "", "完成", "✓", "", "", "", None);
+        assert_eq!(no_session.collapse_id(), None);
     }
 
     /// 每条都要带 `mutable-content`：没有它，App 的通知服务扩展不会被唤起，
@@ -2118,7 +2420,8 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
     /// 安装号）只贡献令牌，入口里的设备必须是电脑实例号。
     #[test]
     fn hms_entry_targets_the_computer_instance() {
-        let content = NotificationContent::new("computer-1", "完成", "✓", "sess-9", "", "", None);
+        let content =
+            NotificationContent::new("computer-1", "event-1", "完成", "✓", "sess-9", "", "", None);
         let target = PushEntry {
             token: "phone-token-1".into(),
             platform: "harmony".into(),
@@ -2215,6 +2518,96 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
         assert_eq!(state.inner.read().await.push_tokens.len(), 1);
         forget_token(&state, "inst", "phone", "tok").await;
         assert!(state.inner.read().await.push_tokens.is_empty());
+        drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 发送口必须先把目标写进队列再回 202；同一个 eventId 重发只回重复计数，不再入队。
+    #[tokio::test]
+    async fn send_handler_acknowledges_only_after_persisting() {
+        let dir = std::env::temp_dir()
+            .join(format!("dsh-directory-send-{}", uuid::Uuid::new_v4()));
+        let queue = crate::push_queue::install_for_test(&dir.join("queue.jsonl")).unwrap();
+        let state = AppState::open(
+            crate::state::Limits::from_env(),
+            &dir.join("tokens.jsonl"),
+            Some(&dir.join("push.jsonl")),
+        )
+        .unwrap();
+        {
+            let mut inner = state.inner.write().await;
+            inner.tokens.insert(
+                "aaaaaaaa".into(),
+                crate::token_store::TokenEntry {
+                    token: "write-token".into(),
+                    read_token: Some("read-token".into()),
+                    last_seen: 1,
+                    expires_at: Some(now_secs() + 3600),
+                },
+            );
+            inner
+                .upsert_push_token(
+                    "aaaaaaaa",
+                    "phone-1",
+                    PushEntry {
+                        token: "phone-token".into(),
+                        platform: "ios".into(),
+                        env: "production".into(),
+                        updated_at: 1,
+                        notification_preferences: json!({}),
+                    },
+                    &state.limits,
+                )
+                .unwrap();
+        }
+        let headers = {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-dsh-instance", "aaaaaaaa".parse().unwrap());
+            headers.insert(
+                header::AUTHORIZATION,
+                "Bearer write-token".parse().unwrap(),
+            );
+            headers
+        };
+        let send = |body: Value| send_handler(State(state.clone()), headers.clone(), Json(body));
+
+        let response = send(json!({
+            "eventId": "evt-1",
+            "title": "完成",
+            "body": "✓",
+            "sessionId": "sess-1",
+        }))
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["targets"], 1);
+        assert_eq!(value["queued"], 1);
+        assert_eq!(queue.lock().unwrap().len(), 1);
+        let queued = queue.lock().unwrap().due(now_secs(), 10);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].1.event_id, "evt-1");
+        assert_eq!(queued[0].1.device_id, "phone-1");
+        assert_eq!(queued[0].1.title, "完成");
+
+        let response = send(json!({
+            "eventId": "evt-1",
+            "title": "完成",
+            "body": "✓",
+            "sessionId": "sess-1",
+        }))
+        .await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["queued"], 0);
+        assert_eq!(value["duplicates"], 1);
+        assert_eq!(queue.lock().unwrap().len(), 1);
+
         drop(state);
         std::fs::remove_dir_all(&dir).unwrap();
     }
