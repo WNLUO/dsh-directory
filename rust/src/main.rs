@@ -1,3 +1,4 @@
+// 本次改动：启动实时活动令牌日志（ActivityKit 结束推送用）。
 // 本次改动：启动持久推送队列并拉起后台重试 worker。
 // 本次改动：定时清理按 IP 连接限流的过期计数桶。
 //! 总控入口：加载持久令牌，启动只在内存保留在线地址的目录服务，并挂上离线推送。
@@ -8,6 +9,7 @@
 //! 另外两个 HTTP 入口负责离线推送：APP 报系统推送令牌、插件请求发一条通知。APNs / 鸿蒙凭据
 //! 只配在这一台服务器上（没配就是关的），中转与自建中转都不用管推送。
 
+mod live_activity_store;
 mod model;
 mod push;
 mod push_queue;
@@ -47,6 +49,11 @@ async fn main() {
     // 推送队列和令牌日志同一口径：打不开就拒绝启动。已经落盘的待发项必须能在重启后接着发。
     if let Err(error) = push_queue::init_from_env() {
         eprintln!("dsh-directory: open push queue failed: {error}");
+        std::process::exit(1);
+    }
+    // 实时活动令牌与推送队列同一口径：打不开就拒绝启动，重启后按落盘内容继续收尾。
+    if let Err(error) = live_activity_store::init_from_env() {
+        eprintln!("dsh-directory: open live activity store failed: {error}");
         std::process::exit(1);
     }
     push::spawn_queue_worker(state.clone());

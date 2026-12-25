@@ -1,3 +1,4 @@
+// 本次改动：新增实时活动令牌登记口与 ActivityKit 结束推送（任务完成 / 失败时替 App 收尾）。
 // 本次改动：发送口改为持久队列（eventId 幂等、跨重启重试），APNs 载荷与头带 eventId / 会话线程。
 // 本次改动：HMS 用例改走发送路径的载荷装配，入口身份只从已认证的实例号来，不再手搓一条内容。
 // 本次改动：鸿蒙载荷的入口 `device` 填电脑实例号（点通知落回那台电脑），不再填手机安装号。
@@ -53,6 +54,7 @@ use ring::signature::{RsaKeyPair, RSA_PSS_SHA256};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::live_activity_store::{LiveActivityEntry, LiveActivityKey, LiveActivityStore};
 use crate::push_queue::{NewPush, QueuedPush};
 use crate::push_store::PushEntry;
 use crate::state::{now_secs, persist_push_token, AppState};
@@ -76,6 +78,8 @@ const MAX_DEVICE_ID_BYTES: usize = 128;
 const MAX_EVENT_ID_BYTES: usize = 128;
 /// 通知线程号是会话的另一份拷贝：正常会话号远小于这个数，截一下免得挤占 4KB 载荷预算。
 const MAX_THREAD_ID_BYTES: usize = 128;
+/// 实时活动号截到这个字节数：它是存储键也进日志，别让超长串撑大文件。
+const MAX_ACTIVITY_ID_BYTES: usize = 128;
 
 struct TokenBucket {
     tokens: f64,
@@ -128,6 +132,13 @@ const APNS_SANDBOX: &str = "https://api.sandbox.push.apple.com";
 
 /// 默认通知的 topic 就是 App 的 bundle id。
 const DEFAULT_TOPIC: &str = "com.dsh.mobile";
+
+/// 实时活动（ActivityKit）推送的 topic 后缀：苹果要求按 bundle id 加这一段，与普通通知分开。
+const LIVE_ACTIVITY_TOPIC_SUFFIX: &str = ".push-type.liveactivity";
+/// 结束推送的 `apns-expiration`：5 分钟后还没投出去就丢，收尾晚了没有意义。
+const LIVE_ACTIVITY_EXPIRATION_SECS: u64 = 300;
+/// 结束后卡片自动消失的时间：同一个 5 分钟，让锁屏上的人看见「完了」再消失。
+const LIVE_ACTIVITY_DISMISSAL_SECS: u64 = 300;
 
 /// 鸿蒙 Push Kit：服务账号 JWT 的 audience 与按 projectId 发送的入口。
 const HMS_JWT_AUD: &str = "https://oauth-login.cloud.huawei.com/oauth2/v3/token";
@@ -462,15 +473,45 @@ impl ApnsClient {
         payload: &Value,
         collapse_id: Option<&str>,
     ) -> Result<(), SendError> {
+        self.deliver(token, env, payload, &alert_headers(&self.config.topic), collapse_id)
+            .await
+    }
+
+    /// 发一条 ActivityKit 结束推送。头与普通通知不同（topic 带后缀、push-type 是 liveactivity、
+    /// 还要 apns-expiration），所以单独开一个口子，复用同一条发送与失败归类。
+    pub async fn send_live_activity(
+        &self,
+        token: &str,
+        env: &str,
+        payload: &Value,
+        expiration: u64,
+    ) -> Result<(), SendError> {
+        self.deliver(
+            token,
+            env,
+            payload,
+            &live_activity_headers(&self.config.topic, expiration),
+            None,
+        )
+        .await
+    }
+
+    async fn deliver(
+        &self,
+        token: &str,
+        env: &str,
+        payload: &Value,
+        headers: &[(&'static str, String)],
+        collapse_id: Option<&str>,
+    ) -> Result<(), SendError> {
         let jwt = self.cached_jwt();
         let mut request = self
             .http
             .post(format!("{}/3/device/{}", endpoint(env), token))
-            .header(header::AUTHORIZATION, format!("bearer {jwt}"))
-            // 令牌鉴权必须自带 topic（App 的 bundle id），否则苹果回 MissingTopic。
-            .header("apns-topic", self.config.topic.as_str())
-            .header("apns-push-type", "alert")
-            .header("apns-priority", "10");
+            .header(header::AUTHORIZATION, format!("bearer {jwt}"));
+        for (name, value) in headers {
+            request = request.header(*name, value.as_str());
+        }
         if let Some(collapse_id) = collapse_id.filter(|value| !value.is_empty()) {
             request = request.header("apns-collapse-id", collapse_id);
         }
@@ -778,6 +819,33 @@ fn endpoint(env: &str) -> &'static str {
     }
 }
 
+/// 实时活动推送的 topic：`<bundle id>.push-type.liveactivity`。苹果按这一段把活动推送与
+/// 普通提醒分开，写错了回 `TopicDisallowed`。
+fn live_activity_topic(bundle: &str) -> String {
+    format!("{bundle}{LIVE_ACTIVITY_TOPIC_SUFFIX}")
+}
+
+/// 普通通知的请求头。
+fn alert_headers(bundle: &str) -> Vec<(&'static str, String)> {
+    vec![
+        // 令牌鉴权必须自带 topic（App 的 bundle id），否则苹果回 MissingTopic。
+        ("apns-topic", bundle.to_string()),
+        ("apns-push-type", "alert".to_string()),
+        ("apns-priority", "10".to_string()),
+    ]
+}
+
+/// ActivityKit 结束推送的请求头。三项都被苹果卡死：topic 必须带活动后缀、push-type 必须是
+/// `liveactivity`、priority 只能是 10；expiration 到了就丢，所以结束推送不做长时间重试。
+fn live_activity_headers(bundle: &str, expiration: u64) -> Vec<(&'static str, String)> {
+    vec![
+        ("apns-topic", live_activity_topic(bundle)),
+        ("apns-push-type", "liveactivity".to_string()),
+        ("apns-priority", "10".to_string()),
+        ("apns-expiration", expiration.to_string()),
+    ]
+}
+
 /// 目标令牌是否该发：空 `device_id` 命中该实例全部令牌，非空时只命中同名设备。
 pub fn should_send(token_device: &str, device_id: &str) -> bool {
     device_id.is_empty() || token_device == device_id
@@ -814,6 +882,57 @@ fn build_payload(
         payload["dshInteraction"] = interaction.clone();
     }
     payload
+}
+
+/// ActivityKit 结束推送的载荷。`content-state` 只填 App 那张 `ContentState` 必需的几格：
+/// 缺的字段客户端 `Codable` 解码有默认值，塞未知字段反而会被当无效内容。
+///
+/// `running` 必须显式写 false —— 它解码时的缺省是 true，漏了这张卡会显示成还在跑。
+fn build_live_activity_end_payload(
+    instance_id: &str,
+    title: &str,
+    body: &str,
+    session_id: &str,
+    kind: &str,
+    now: u64,
+) -> Value {
+    let failed = kind == "failed";
+    // 岛右边那一格只有一个字：正文有就用正文（失败原因），没有就退回勾 / 叉。
+    let island_word = if body.is_empty() {
+        if failed {
+            "✗"
+        } else {
+            "✓"
+        }
+    } else {
+        body
+    };
+    json!({
+        "aps": {
+            // 苹果按这一刻的钟算计时，缺了就整条不收。
+            "timestamp": now,
+            "event": "end",
+            "dismissal-date": now + LIVE_ACTIVITY_DISMISSAL_SECS,
+            "content-state": {
+                "summary": title,
+                "status": body,
+                "brand": "",
+                "running": false,
+                "pending": false,
+                "runningCount": 0,
+                "pendingCount": 0,
+                "finished": true,
+                "elapsed": "",
+                "islandKind": if failed { "failed" } else { "done" },
+                "islandWord": island_word,
+                "cardPrimary": title,
+                "islandPrimary": title,
+                "targetDevice": instance_id,
+                "targetSession": session_id,
+                "targetTitle": title,
+            }
+        }
+    })
 }
 
 fn hms_send_url(project_id: &str) -> String {
@@ -1029,11 +1148,12 @@ fn signing_key_from_der(der: &[u8]) -> Result<SigningKey, String> {
     .map_err(|error| format!("APNS_KEY 不是可解析的 ES256 私钥：{error}"))
 }
 
-/// 两个入口。挂在总控同一个端口上，反代前缀（`/findme/`）由部署侧统一加。
+/// 推送的几个入口。挂在总控同一个端口上，反代前缀（`/findme/`）由部署侧统一加。
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/push/token", post(token_handler))
         .route("/push/token/delete", post(token_delete_handler))
+        .route("/push/live-activity/token", post(live_activity_token_handler))
         .route("/push/send", post(send_handler))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
@@ -1209,6 +1329,79 @@ async fn token_delete_handler(
     let mut inner = state.inner.write().await;
     if let Err(error) = inner.delete_push_device(&instance_id, &device_id) {
         eprintln!("push store: removal write failed: {error}");
+        return reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "ok": false, "error": "store unavailable" }),
+        );
+    }
+    reply(StatusCode::OK, json!({ "ok": true }))
+}
+
+/// `POST /push/live-activity/token`：App 在前台 / 后台窗口内把每张实时活动的 ActivityKit
+/// 推送令牌报上来。正文 `{deviceId, activityId, sessionId, token, env?}`。
+///
+/// 鉴权与 `/push/token` 同一套读令牌：报令牌是读口的事，能发通知、能改地址的写令牌不拿来登记。
+/// 同一 `activityId` 后报的顶掉先报的 —— 活动重启、令牌轮换都往这一条口子上覆盖。
+/// 登记口和通知令牌共用一个按实例的令牌桶：都是「把令牌写进总控」，没必要开第二个口子。
+async fn live_activity_token_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let instance_id = match authorized(&state, &headers, false).await {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if !token_register_allowed(&instance_id) {
+        return reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "ok": false, "error": "too many token registrations" }),
+        );
+    }
+    let field = |name: &str| {
+        body.get(name)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let device_id = truncate_device_id(&field("deviceId")).to_string();
+    let activity_id = byte_prefix(&field("activityId"), MAX_ACTIVITY_ID_BYTES).to_string();
+    let session_id = field("sessionId");
+    let token = field("token");
+    if device_id.is_empty() || activity_id.is_empty() || session_id.is_empty() || token.is_empty() {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({ "ok": false, "error": "deviceId, activityId, sessionId and token are required" }),
+        );
+    }
+    let env = normalize_env(body.get("env").and_then(Value::as_str)).to_string();
+    let Some(store) = crate::live_activity_store::global() else {
+        return reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({ "ok": false, "error": "store unavailable" }),
+        );
+    };
+    let entry = LiveActivityEntry {
+        token,
+        session_id,
+        updated_at: now_secs(),
+        env,
+    };
+    let key = LiveActivityKey {
+        instance_id,
+        device_id,
+        activity_id,
+    };
+    let written = {
+        let mut guard = store.lock().unwrap_or_else(|error| error.into_inner());
+        guard.record(&key, &entry, entry.updated_at)
+    };
+    if let Err(error) = written {
+        eprintln!(
+            "live activity store: write failed instance={} device={} activity={:?}: {error}",
+            key.instance_id, key.device_id, key.activity_id
+        );
         return reply(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({ "ok": false, "error": "store unavailable" }),
@@ -1405,6 +1598,19 @@ async fn send_handler(
         Some(value @ ("completed" | "failed" | "pending")) => value.to_string(),
         _ => String::new(),
     };
+    let content = NotificationContent::new(
+        &instance_id,
+        &event_id,
+        &title,
+        body.get("body").and_then(Value::as_str).unwrap_or(""),
+        &session_id,
+        &workspace_id,
+        &category,
+        interaction,
+    );
+    // 实时活动收尾先排出去：它按活动自己的令牌走，与「这条通知发给哪几台手机」无关，
+    // 也不该被下面那条发送限流挡住 —— App 被系统挂起时，这一刀是它唯一的收尾来源。
+    schedule_live_activity_end(&content, &device_id, &kind);
 
     let mut inner = state.inner.write().await;
     if !inner.push_allowed(&instance_id) {
@@ -1426,16 +1632,6 @@ async fn send_handler(
             json!({ "ok": true, "targets": 0, "queued": 0, "duplicates": 0 }),
         );
     }
-    let content = NotificationContent::new(
-        &instance_id,
-        &event_id,
-        &title,
-        body.get("body").and_then(Value::as_str).unwrap_or(""),
-        &session_id,
-        &workspace_id,
-        &category,
-        interaction,
-    );
     let targets_len = targets.len();
     let pushes: Vec<NewPush> = targets
         .iter()
@@ -1505,6 +1701,152 @@ async fn send_with_retry(
             client.send(token, env, payload, collapse_id).await
         }
         other => other,
+    }
+}
+
+/// `/push/send` 里 `kind` 为 completed / failed 时替 App 收尾实时活动。返回排出去的条数
+/// （0 = 这条会话没上报过活动，或这个 kind 不该收尾）。
+///
+/// `pending` 不发：运行中 / 等你处理的本地更新仍由 App 自己推给 ActivityKit。总控只在
+/// 「这条会话结束了」这一刻补一刀，防的是 App 被系统挂起、自己收不了尾。
+///
+/// 不落盘、不排队：结束推送是尽力而为，晚到一点就没意义；失败只记日志，不影响 `/push/send`
+/// 已经回出去的 202。
+fn schedule_live_activity_end(
+    content: &NotificationContent,
+    device_id: &str,
+    kind: &str,
+) -> usize {
+    if kind != "completed" && kind != "failed" {
+        return 0;
+    }
+    let Some(store) = crate::live_activity_store::global() else {
+        return 0;
+    };
+    let targets = {
+        let guard = store.lock().unwrap_or_else(|error| error.into_inner());
+        guard.tokens_for(&content.instance_id, device_id, &content.session_id)
+    };
+    if targets.is_empty() {
+        return 0;
+    }
+    let scheduled = targets.len();
+    let payload = build_live_activity_end_payload(
+        &content.instance_id,
+        &content.title,
+        &content.body,
+        &content.session_id,
+        kind,
+        now_secs(),
+    );
+    tokio::spawn(async move {
+        for (key, entry) in targets {
+            deliver_live_activity_end(&store, &key, &entry, &payload).await;
+        }
+    });
+    scheduled
+}
+
+/// 给苹果发一条结束推送：抖动重发一次，环境猜错再换另一头试一次。
+/// 结果交给 `settle_live_activity_end`：成功改记环境，令牌失效摘记录，其余失败只记日志。
+async fn deliver_live_activity_end(
+    store: &Arc<Mutex<LiveActivityStore>>,
+    key: &LiveActivityKey,
+    entry: &LiveActivityEntry,
+    payload: &Value,
+) {
+    let Some(client) = apns_client() else {
+        eprintln!(
+            "push: live activity end skipped instance={} device={} activity={:?} session={:?} reason=apns-disabled",
+            key.instance_id, key.device_id, key.activity_id, entry.session_id
+        );
+        return;
+    };
+    let expiration = now_secs().saturating_add(LIVE_ACTIVITY_EXPIRATION_SECS);
+    let mut env = entry.env.clone();
+    let mut outcome =
+        send_live_activity_with_retry(&client, &entry.token, &env, payload, expiration).await;
+    if let Err(error) = &outcome {
+        // 开发版拿到的是沙盒令牌：换另一头再试一次，成功就把这张活动的环境改记成那一头。
+        // 410 是令牌注销了，换环境也一样，直接摘。
+        if error.invalid_token && !error.unregistered {
+            let other = other_env(&env);
+            match send_live_activity_with_retry(&client, &entry.token, other, payload, expiration)
+                .await
+            {
+                Ok(()) => {
+                    env = other.to_string();
+                    outcome = Ok(());
+                }
+                // 换环境这一发才是「这枚令牌还有没有用」的最终答案。
+                Err(second) => outcome = Err(second),
+            }
+        }
+    }
+    settle_live_activity_end(store, key, entry, &env, &outcome);
+}
+
+/// 结束推送的那一次短重试：限流 / 5xx / 超时等一拍再来一次；令牌与凭据类错误重发也一样拒。
+async fn send_live_activity_with_retry(
+    client: &ApnsClient,
+    token: &str,
+    env: &str,
+    payload: &Value,
+    expiration: u64,
+) -> Result<(), SendError> {
+    match client
+        .send_live_activity(token, env, payload, expiration)
+        .await
+    {
+        Err(error) if error.retryable => {
+            tokio::time::sleep(SEND_RETRY_DELAY).await;
+            client
+                .send_live_activity(token, env, payload, expiration)
+                .await
+        }
+        other => other,
+    }
+}
+
+/// 一次结束推送的收尾：成功且换了环境就改记；苹果说不认这枚令牌就按值摘掉；
+/// 其余失败打一条带齐上下文的日志 —— 尽力而为不等于静默。
+fn settle_live_activity_end(
+    store: &Arc<Mutex<LiveActivityStore>>,
+    key: &LiveActivityKey,
+    entry: &LiveActivityEntry,
+    env: &str,
+    outcome: &Result<(), SendError>,
+) {
+    let mut guard = store.lock().unwrap_or_else(|error| error.into_inner());
+    match outcome {
+        Ok(()) => {
+            if env != entry.env {
+                if let Err(error) = guard.set_env(key, &entry.token, env) {
+                    eprintln!(
+                        "live activity store: env update failed instance={} device={} activity={:?}: {error}",
+                        key.instance_id, key.device_id, key.activity_id
+                    );
+                }
+            }
+        }
+        Err(error) => {
+            if error.invalid_token {
+                if let Err(write_error) = guard.remove_token(key, &entry.token) {
+                    eprintln!(
+                        "live activity store: removal write failed instance={} device={} activity={:?}: {write_error}",
+                        key.instance_id, key.device_id, key.activity_id
+                    );
+                }
+            }
+            eprintln!(
+                "push: live activity end failed instance={} device={} activity={:?} session={:?} kind={} reason={error}",
+                key.instance_id,
+                key.device_id,
+                key.activity_id,
+                entry.session_id,
+                error.kind()
+            );
+        }
     }
 }
 
@@ -2610,5 +2952,324 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
 
         drop(state);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 实时活动令牌表的测试实例：整个测试进程共用一份（全局表只能装一次），
+    /// 各用例用各自唯一的实例号 / 设备号，互不干扰。
+    fn live_activity_store() -> Arc<Mutex<LiveActivityStore>> {
+        static STORE: OnceLock<Arc<Mutex<LiveActivityStore>>> = OnceLock::new();
+        STORE
+            .get_or_init(|| {
+                let path = std::env::temp_dir().join("dsh-directory-live-activity-tests.jsonl");
+                let _ = std::fs::remove_file(&path);
+                crate::live_activity_store::install_for_test(&path)
+                    .expect("测试用实时活动日志应能打开")
+            })
+            .clone()
+    }
+
+    /// `/push/live-activity/token` 的契约：只认读令牌、四格缺一 400、同一 activityId 覆盖。
+    #[tokio::test]
+    async fn live_activity_registration_checks_the_read_token_and_every_field() {
+        let dir = std::env::temp_dir().join(format!(
+            "dsh-directory-live-reg-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = AppState::open(
+            crate::state::Limits::from_env(),
+            &dir.join("tokens.jsonl"),
+            None,
+        )
+        .unwrap();
+        {
+            let mut inner = state.inner.write().await;
+            inner.tokens.insert(
+                "aaaaaaaa".into(),
+                crate::token_store::TokenEntry {
+                    token: "write-token".into(),
+                    read_token: Some("read-token".into()),
+                    last_seen: 1,
+                    expires_at: Some(now_secs() + 3600),
+                },
+            );
+        }
+        let headers = |token: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-dsh-instance", "aaaaaaaa".parse().unwrap());
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+            headers
+        };
+        let body = json!({
+            "deviceId": "phone-1",
+            "activityId": "act-1",
+            "sessionId": "sess-1",
+            "token": "la-token",
+        });
+        let register = |headers: HeaderMap, body: Value| {
+            live_activity_token_handler(State(state.clone()), headers, Json(body))
+        };
+
+        // 缺一格就是 400：正文契约少一样都拼不出一个能收尾的活动。
+        for missing in ["deviceId", "activityId", "sessionId", "token"] {
+            let mut incomplete = body.clone();
+            incomplete.as_object_mut().unwrap().remove(missing);
+            let response = register(headers("read-token"), incomplete).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "缺 {missing}");
+        }
+        // 写令牌能发通知、能改地址，不能拿来登记活动令牌。
+        let response = register(headers("write-token"), body.clone()).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = register(headers("read-token"), body.clone()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(value["ok"], true);
+        let instance = "aaaaaaaa";
+        let stored = live_activity_store()
+            .lock()
+            .unwrap()
+            .tokens_for(instance, "phone-1", "sess-1");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].1.token, "la-token");
+        assert_eq!(stored[0].1.env, "production", "不带 env 按生产记");
+
+        // 同一 activityId 再报一次：令牌与环境跟着换，表里不会留两条。
+        let mut overwrite = body.clone();
+        overwrite["token"] = json!("la-token-2");
+        overwrite["env"] = json!("sandbox");
+        let response = register(headers("read-token"), overwrite).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored = live_activity_store()
+            .lock()
+            .unwrap()
+            .tokens_for(instance, "phone-1", "sess-1");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].1.token, "la-token-2");
+        assert_eq!(stored[0].1.env, "sandbox");
+
+        drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 结束推送的载荷形状与 iOS 客户端那张 `ContentState` 对齐：不多不少正好这些键。
+    #[test]
+    fn live_activity_end_payload_matches_the_client_state() {
+        let now = 1_700_000_000u64;
+        let payload =
+            build_live_activity_end_payload("computer-1", "修复登录", "✓", "sess-9", "completed", now);
+        let aps = payload["aps"].as_object().expect("aps 必须是对象");
+        assert_eq!(aps["timestamp"], now);
+        assert_eq!(aps["event"], "end");
+        assert_eq!(aps["dismissal-date"], now + LIVE_ACTIVITY_DISMISSAL_SECS);
+        let state = aps["content-state"]
+            .as_object()
+            .expect("content-state 必须是对象");
+        // 少一格客户端会按默认值兜底，多一格是客户端不认识的字段（`Codable` 严格解码）。
+        let expected = [
+            "summary",
+            "status",
+            "brand",
+            "running",
+            "pending",
+            "runningCount",
+            "pendingCount",
+            "finished",
+            "elapsed",
+            "islandKind",
+            "islandWord",
+            "cardPrimary",
+            "islandPrimary",
+            "targetDevice",
+            "targetSession",
+            "targetTitle",
+        ];
+        assert_eq!(
+            state.len(),
+            expected.len(),
+            "content-state 只能有这几格: {:?}",
+            state.keys().collect::<Vec<_>>()
+        );
+        for key in expected {
+            assert!(state.contains_key(key), "缺 {key}");
+        }
+        assert_eq!(state["summary"], "修复登录");
+        assert_eq!(state["status"], "✓");
+        assert_eq!(state["brand"], "");
+        assert_eq!(state["running"], false);
+        assert_eq!(state["pending"], false);
+        assert_eq!(state["runningCount"], 0);
+        assert_eq!(state["pendingCount"], 0);
+        assert_eq!(state["finished"], true);
+        assert_eq!(state["elapsed"], "");
+        assert_eq!(state["islandKind"], "done");
+        assert_eq!(state["islandWord"], "✓");
+        assert_eq!(state["cardPrimary"], "修复登录");
+        assert_eq!(state["islandPrimary"], "修复登录");
+        assert_eq!(state["targetDevice"], "computer-1");
+        assert_eq!(state["targetSession"], "sess-9");
+        assert_eq!(state["targetTitle"], "修复登录");
+
+        // 失败：状态档与那个字换一套；正文有内容时就用正文（失败原因），不退回叉。
+        let failed =
+            build_live_activity_end_payload("computer-1", "修复登录", "", "sess-9", "failed", now);
+        assert_eq!(failed["aps"]["content-state"]["islandKind"], "failed");
+        assert_eq!(failed["aps"]["content-state"]["islandWord"], "✗");
+        assert_eq!(failed["aps"]["content-state"]["status"], "");
+        let with_reason = build_live_activity_end_payload(
+            "computer-1",
+            "修复登录",
+            "编译失败",
+            "sess-9",
+            "failed",
+            now,
+        );
+        assert_eq!(with_reason["aps"]["content-state"]["islandKind"], "failed");
+        assert_eq!(with_reason["aps"]["content-state"]["islandWord"], "编译失败");
+        assert_eq!(with_reason["aps"]["content-state"]["status"], "编译失败");
+    }
+
+    /// 苹果对活动推送挑得很死：topic 带后缀、push-type 是 liveactivity、priority 10、带过期时刻。
+    #[test]
+    fn live_activity_headers_use_the_activitykit_topic_and_type() {
+        let headers = live_activity_headers("com.dsh.mobile", 1_700_000_300);
+        let value = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(
+            value("apns-topic"),
+            Some("com.dsh.mobile.push-type.liveactivity")
+        );
+        assert_eq!(value("apns-push-type"), Some("liveactivity"));
+        assert_eq!(value("apns-priority"), Some("10"));
+        assert_eq!(value("apns-expiration"), Some("1700000300"));
+        // 普通通知那套头不许被活动推送改掉。
+        let alert = alert_headers("com.dsh.mobile");
+        assert_eq!(alert[0].1, "com.dsh.mobile");
+        assert_eq!(alert[1].1, "alert");
+    }
+
+    /// 结束推送的收尾：换环境成功就改记；苹果说不认这枚令牌就按值摘掉。
+    #[test]
+    fn live_activity_settlement_records_env_and_forgets_invalid_tokens() {
+        let store = live_activity_store();
+        let instance = format!("inst-{}", uuid::Uuid::new_v4());
+        let key = LiveActivityKey {
+            instance_id: instance.clone(),
+            device_id: "phone".into(),
+            activity_id: "act-1".into(),
+        };
+        let entry = LiveActivityEntry {
+            token: "la-token".into(),
+            session_id: "sess-1".into(),
+            updated_at: now_secs(),
+            env: "production".into(),
+        };
+        store
+            .lock()
+            .unwrap()
+            .record(&key, &entry, entry.updated_at)
+            .unwrap();
+
+        // 换到沙盒才成：记录改记成沙盒，令牌还在。
+        settle_live_activity_end(&store, &key, &entry, "sandbox", &Ok(()));
+        let found = store.lock().unwrap().tokens_for(&instance, "phone", "sess-1");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.env, "sandbox");
+
+        // 410：这枚令牌没了，直接摘，重启后也不回来。
+        let gone = SendError {
+            message: "apns rejected (410): Unregistered".into(),
+            kind: "unregistered",
+            invalid_token: true,
+            unregistered: true,
+            retryable: false,
+        };
+        settle_live_activity_end(&store, &key, &found[0].1, "sandbox", &Err(gone));
+        assert!(store
+            .lock()
+            .unwrap()
+            .tokens_for(&instance, "phone", "sess-1")
+            .is_empty());
+
+        // 鉴权类失败不摘令牌：重发一次修好凭据就还能用。
+        store
+            .lock()
+            .unwrap()
+            .record(&key, &entry, entry.updated_at)
+            .unwrap();
+        let auth = SendError {
+            message: "apns rejected (403): InvalidProviderToken".into(),
+            kind: "auth",
+            invalid_token: false,
+            unregistered: false,
+            retryable: false,
+        };
+        settle_live_activity_end(&store, &key, &entry, "production", &Err(auth));
+        assert_eq!(
+            store
+                .lock()
+                .unwrap()
+                .tokens_for(&instance, "phone", "sess-1")
+                .len(),
+            1
+        );
+    }
+
+    /// 只有「这条会话结束了」才收尾：pending 不发，别的设备 / 会话不发，没令牌也不发。
+    #[tokio::test]
+    async fn live_activity_end_is_scheduled_only_for_finished_sessions() {
+        let store = live_activity_store();
+        let instance = format!("inst-{}", uuid::Uuid::new_v4());
+        let key = LiveActivityKey {
+            instance_id: instance.clone(),
+            device_id: "phone-1".into(),
+            activity_id: "act-1".into(),
+        };
+        let entry = LiveActivityEntry {
+            token: "la-token".into(),
+            session_id: "sess-1".into(),
+            updated_at: now_secs(),
+            env: "production".into(),
+        };
+        store
+            .lock()
+            .unwrap()
+            .record(&key, &entry, entry.updated_at)
+            .unwrap();
+
+        let content =
+            NotificationContent::new(&instance, "evt-1", "完成", "✓", "sess-1", "", "", None);
+        // pending：运行中 / 等你处理的本地更新仍由 App 做，总控不发。
+        assert_eq!(schedule_live_activity_end(&content, "", "pending"), 0);
+        // 认不出的 kind 也不发。
+        assert_eq!(schedule_live_activity_end(&content, "", ""), 0);
+        // 别的设备、别的会话都不命中。
+        assert_eq!(schedule_live_activity_end(&content, "phone-2", "completed"), 0);
+        let other_session =
+            NotificationContent::new(&instance, "evt-1", "完成", "✓", "sess-2", "", "", None);
+        assert_eq!(
+            schedule_live_activity_end(&other_session, "", "completed"),
+            0
+        );
+        // 对上了：排出去一条（测试环境没配 APNs，发送任务只打日志）。
+        assert_eq!(schedule_live_activity_end(&content, "phone-1", "completed"), 1);
+        assert_eq!(schedule_live_activity_end(&content, "", "failed"), 1);
+
+        // 没上报过活动的实例：一条都不排。
+        let stranger =
+            NotificationContent::new("inst-none", "evt-1", "完成", "✓", "sess-1", "", "", None);
+        assert_eq!(
+            schedule_live_activity_end(&stranger, "", "completed"),
+            0
+        );
     }
 }

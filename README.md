@@ -1,4 +1,4 @@
-<!-- 总控协议、令牌与推送令牌持久化、单实例部署约定。 -->
+<!-- 总控协议、令牌 / 推送令牌 / 实时活动令牌持久化、单实例部署约定。 -->
 # dsh-directory
 
 公用中转的**总控 / 地址目录**：知道「哪台设备现在挂在哪、能用哪些地址连它」，并代替所有中转
@@ -8,7 +8,8 @@
 - APP 用长连接向总控查 / 订阅这些地址；
 - 地址没变化时**一个字都不推**，链路保持静默；
 - 在线地址与订阅只放内存；设备令牌独立落盘，重启后继续使用原令牌查询新上报的地址；
-- 离线推送（APNs / 鸿蒙 Push Kit）也只在这里配凭据：APP 把推送令牌报上来，插件请求发通知。
+- 离线推送（APNs / 鸿蒙 Push Kit）也只在这里配凭据：APP 把推送令牌报上来，插件请求发通知；
+  App 在窗口内还会报每张实时活动的 ActivityKit 令牌，任务收尾时总控直接用结束推送替它收尾。
 
 这是本项目的后端。以后要做的管理前端放在同一目录的另一个子文件夹里（例如 `web/`），
 和后端分开。
@@ -37,6 +38,7 @@ cargo run --release
 | `BIND` | 监听地址 | `0.0.0.0:8787` |
 | `TOKEN_STORE_PATH` | 设备令牌日志路径；目录须可写，现有文件读取失败则拒绝启动 | `data/tokens.jsonl` |
 | `PUSH_STORE_PATH` | 推送令牌日志路径；同样写不了就拒绝启动 | `data/push-tokens.jsonl` |
+| `PUSH_LIVE_ACTIVITY_PATH` | 实时活动令牌日志路径；打不开就拒绝启动 | `data/live-activity-tokens.jsonl` |
 | `PUSH_QUEUE_PATH` | 推送持久队列；打不开就拒绝启动 | `data/push-queue.jsonl` |
 | `PUSH_QUEUE_MAX` | 推送队列最多保留多少条未发项 | `10000` |
 | `PUSH_QUEUE_TTL_SECS` | 未发项最长保留时间（秒） | `86400` |
@@ -148,6 +150,7 @@ APP  → 总控   { "type": "ask" }
 | 入口 | 谁打 | 正文 |
 | --- | --- | --- |
 | `POST /push/token` | APP | `{deviceId, token, platform?, env?}`：这台手机在这台电脑上的推送令牌；`platform` 为 `ios`（缺省）或 `harmony` |
+| `POST /push/live-activity/token` | APP | `{deviceId, activityId, sessionId, token, env?}`：这张实时活动自己的 ActivityKit 推送令牌 |
 | `POST /push/send` | 插件 | `{eventId?, title, body?, sessionId?, workspaceId?, kind?, category?, interaction?, deviceId?}`：一条要发的通知 |
 
 - `/push/token` 只认**读令牌**（`verify_read_token`）。写令牌能改设备地址、能发通知，不拿来
@@ -157,6 +160,22 @@ APP  → 总控   { "type": "ask" }
 - `POST /push/send` 推给该实例登记过的**全部**手机，触发点仍是宿主（任务收尾、审批 / 提问卡）。
   目标先写进持久队列再回 202（`{ok:true, targets, queued, duplicates, evicted}`），后台 worker
   按退避重试；每实例限一分钟 60 条、突发 20 条。没有目标时回 200。
+- `POST /push/live-activity/token` 与 `/push/token` 同一套**读令牌**鉴权（写令牌 403），四格缺一
+  回 400。按 `(instanceId, deviceId, activityId)` 存一份，同一活动后报的覆盖先报的；落盘
+  （0600）后重启恢复。12 小时没再上报的当死记录，全表最多两万条，超出按 `updatedAt` 最旧的淘汰。
+- `/push/send` 收到 `kind=completed|failed` 时，按目标设备（`deviceId` 空 = 该实例全部）与
+  `sessionId` 找这张会话的活动令牌，**异步**发 ActivityKit 结束推送；`kind=pending` 不发 ——
+  运行中 / 等你处理的本地更新仍由 App 自己推给 ActivityKit，总控只在会话结束这一刻补一刀，
+  防的是 App 被系统挂起、自己收不了尾。
+- 结束推送的请求头：`apns-push-type: liveactivity`、`apns-topic: <APNS_TOPIC>.push-type.liveactivity`、
+  `apns-priority: 10`、`apns-expiration`（5 分钟后丢弃）。载荷是 `aps.timestamp` + `aps.event=end` +
+  `aps.dismissal-date`（5 分钟后卡片消失）+ `aps.content-state`，只填 App 那张 `ContentState` 必需的
+  几格（`summary/status/brand/running/pending/runningCount/pendingCount/finished/elapsed/islandKind/
+  islandWord/cardPrimary/islandPrimary/targetDevice/targetSession/targetTitle`），缺的字段由客户端
+  `Codable` 默认值兜底；塞客户端不认识的字段会被当无效内容。
+- 结束推送不落队列，尽力而为：环境与普通通知同一套（`BadDeviceToken` 换另一头再试一次，成功就改记
+  这张活动的环境；`410 Unregistered` 直接摘令牌），抖动失败重发一次，仍失败只记一条带
+  实例 / 设备 / 活动 / 会话 / 原因的日志，不影响 `/push/send` 的 202。
 - `eventId` 是跨请求幂等键：同一事件对同一台手机只入队一次；没有 `eventId` 的老宿主保持
   “每条都入队”的旧行为。同一个 eventId 只代表同一份内容，卡片占位 approvalId → 真 id 必须换
   eventId。队列项默认 24 小时过期，超过条数上限时淘汰最老的并写日志。
@@ -224,6 +243,7 @@ APP  → 总控   { "type": "ask" }
 - 配置：`/opt/dsh-directory/dsh-directory.env`（`BIND` 等环境覆盖，权限 600，不入库）。
 - 令牌：systemd 单元通过 `StateDirectory` 创建 `/var/lib/dsh-directory`（服务用户可写、目录 700），
   `TOKEN_STORE_PATH=/var/lib/dsh-directory/tokens.jsonl`、`PUSH_STORE_PATH=/var/lib/dsh-directory/push-tokens.jsonl`、
+  `PUSH_LIVE_ACTIVITY_PATH=/var/lib/dsh-directory/live-activity-tokens.jsonl`、
   `PUSH_QUEUE_PATH=/var/lib/dsh-directory/push-queue.jsonl`；
   新文件权限 600。更新二进制或重启服务须保留该目录，并纳入备份；不把令牌文件放进源码或发布包。
   容器部署须给该路径挂持久卷。
@@ -237,7 +257,8 @@ APP  → 总控   { "type": "ask" }
 再 `systemctl restart dsh-directory`。首次更新服务单元需执行 `systemctl daemon-reload`。改了 nginx
 片段才需要 `nginx -t && nginx -s reload`。
 
-定向验证：`cd rust && cargo test --locked state::tests && cargo test --locked token_store::tests`。测试使用
+定向验证：`cd rust && cargo test --locked state::tests && cargo test --locked token_store::tests`；
+推送与实时活动：`cargo test --locked push`、`cargo test --locked live_activity`。测试使用
 独立临时目录，不读取或写入部署令牌文件。
 
 上线后校验：`curl https://ai-hub.wnluo.com/findme/healthz` 应返回 `{"ok":true,...}`；
