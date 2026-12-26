@@ -1,3 +1,4 @@
+// 2026-12-26：完成 / 失败提醒后补发 iOS 静默推送（content-available），不落盘、不重试。
 // 2026-12-26：结束推送按这一轮活动收尾（不再误收同会话新活动），回填设备 / 样式 / 计时；
 // 折叠 id 改按事件槽、普通提醒补 apns-expiration。
 // 本次改动：新增实时活动令牌登记口与 ActivityKit 结束推送（任务完成 / 失败时替 App 收尾）。
@@ -174,6 +175,9 @@ const LIVE_ACTIVITY_EXPIRATION_SECS: u64 = 300;
 const LIVE_ACTIVITY_DISMISSAL_SECS: u64 = 300;
 /// 普通提醒离线保留 15 分钟：手机不在线时苹果至少还会按这一格继续投，而不是只试一次。
 const ALERT_EXPIRATION_SECS: u64 = 900;
+/// 静默推送的 `apns-expiration`：5 分钟内还投不出去就丢。它是「现在去核对一下」的一次
+/// 唤起，过了这一轮再叫醒 App 只会读到已经过期的状态。
+const BACKGROUND_EXPIRATION_SECS: u64 = 300;
 /// 结束事件与活动起点的容差：同一轮收尾与起点前后脚到，别被毫秒差挡掉。
 const LIVE_ACTIVITY_ROUND_TOLERANCE_MS: u64 = 5_000;
 
@@ -539,6 +543,28 @@ impl ApnsClient {
         .await
     }
 
+    /// 发一条 iOS 静默推送：`aps.content-available=1` 让 App 在后台醒来自己核对状态，
+    /// 不弹横幅、不出声。头与 alert 不同（`background` + priority 5 + 5 分钟过期），
+    /// 所以单独开一个口子，复用同一条发送与失败归类。
+    ///
+    /// 不排队、不重试：这条通道是 alert 的补充，晚到就失去意义，失败只由调用方记日志。
+    pub async fn send_background(
+        &self,
+        token: &str,
+        env: &str,
+        payload: &Value,
+    ) -> Result<(), SendError> {
+        let expiration = now_secs().saturating_add(BACKGROUND_EXPIRATION_SECS);
+        self.deliver(
+            token,
+            env,
+            payload,
+            &background_headers(&self.config.topic, expiration),
+            None,
+        )
+        .await
+    }
+
     async fn deliver(
         &self,
         token: &str,
@@ -893,6 +919,19 @@ fn live_activity_headers(bundle: &str, expiration: u64) -> Vec<(&'static str, St
     ]
 }
 
+/// 静默推送（background）的请求头。`apns-priority` 只有 5 是合法的低优先级：它不打断用户，
+/// 也不保证立刻投递；写 10 会被苹果当成「静默推送却要人立刻看见」的矛盾组合。
+///
+/// topic 仍是 App 的 bundle id；`apns-expiration` 是绝对 Unix 秒（见 `BACKGROUND_EXPIRATION_SECS`）。
+fn background_headers(bundle: &str, expiration: u64) -> Vec<(&'static str, String)> {
+    vec![
+        ("apns-topic", bundle.to_string()),
+        ("apns-push-type", "background".to_string()),
+        ("apns-priority", "5".to_string()),
+        ("apns-expiration", expiration.to_string()),
+    ]
+}
+
 /// 目标令牌是否该发：空 `device_id` 命中该实例全部令牌，非空时只命中同名设备。
 pub fn should_send(token_device: &str, device_id: &str) -> bool {
     device_id.is_empty() || token_device == device_id
@@ -927,6 +966,23 @@ fn build_payload(
     });
     if let Some(interaction) = interaction {
         payload["dshInteraction"] = interaction.clone();
+    }
+    payload
+}
+
+/// 收尾静默推送的载荷：只有 `aps.content-available=1` 与三个身份键。
+///
+/// 不写 alert / sound / badge / category —— 这条推送不打扰用户，只让 App 在后台醒来，
+/// 按 `eventId` 去核对这一轮的最终状态。`eventId` 为空（老宿主）时不写空键，与 alert
+/// 载荷同一套取舍。
+fn build_background_payload(instance_id: &str, event_id: &str, session_id: &str) -> Value {
+    let mut payload = json!({
+        "aps": { "content-available": 1 },
+        "sessionId": session_id,
+        "instanceId": instance_id,
+    });
+    if !event_id.is_empty() {
+        payload["eventId"] = json!(event_id);
     }
     payload
 }
@@ -1799,6 +1855,9 @@ async fn send_handler(
             );
         }
     };
+    // alert 已经落盘排队，再补一条 iOS 静默推送：本轮结束 / 失败时让 App 在后台自己核对
+    // 最新状态。它不落盘、不重试，失败只记日志 —— 202 的语义不变，还是「alert 已排进队列」。
+    schedule_background_pushes(&content, &targets, &kind);
     // 202 的含义是「已经落盘排队」，不是「已经发出」：真正的发送由 worker 在后台重试。
     reply(
         StatusCode::ACCEPTED,
@@ -1833,6 +1892,74 @@ async fn send_with_retry(
             client.send(token, env, payload, collapse_id).await
         }
         other => other,
+    }
+}
+
+/// `/push/send` 里 completed / failed 的补充通道：给每台 iOS 手机补一条静默推送，让它在
+/// 后台醒来核对这一轮的结果（App 在前台、横幅被折叠、或用户关了提醒时，alert 是看不见的，
+/// 静默推送是唯一还能指望的信号）。
+///
+/// 只发 `platform == "ios"` 的目标：鸿蒙侧走 HMS 通知，安卓先不接 FCM，都没有对应的静默
+/// 通道。目标已经按这台手机自己的提醒偏好过滤过（`PushEntry::allows`），关掉完成提醒的手机
+/// 不会被这一条叫醒。
+///
+/// 不落盘、不重试：返回排出去的条数（0 = 这个 kind 不该补，或没有 iOS 目标），失败只记日志。
+/// 同一 `eventId` 的重投不去重（幂等键只属于 alert 队列）：静默推送本身就是「去核对一下」的
+/// 幂等指令，多叫醒一次只是多一次拉取。
+fn schedule_background_pushes(
+    content: &NotificationContent,
+    targets: &[(String, PushEntry)],
+    kind: &str,
+) -> usize {
+    if kind != "completed" && kind != "failed" {
+        return 0;
+    }
+    let deliveries: Vec<(String, String, String)> = targets
+        .iter()
+        .filter(|(_, entry)| entry.platform == "ios")
+        .map(|(device_id, entry)| (device_id.clone(), entry.token.clone(), entry.env.clone()))
+        .collect();
+    if deliveries.is_empty() {
+        return 0;
+    }
+    let payload =
+        build_background_payload(&content.instance_id, &content.event_id, &content.session_id);
+    let instance_id = content.instance_id.clone();
+    let event_id = content.event_id.clone();
+    let scheduled = deliveries.len();
+    tokio::spawn(async move {
+        for (device_id, token, env) in deliveries {
+            deliver_background_push(&instance_id, &event_id, &device_id, &token, &env, &payload)
+                .await;
+        }
+    });
+    scheduled
+}
+
+/// 静默推送的一次投递：只试一次，失败只记日志。
+///
+/// 既不做抖动重发，也不像 alert 那样换另一个 APNs 环境再试：静默推送晚到就没有意义，重发
+/// 还会在用户已经看到通知之后再唤起一次 App。APNs 没配置时同样只记一行 —— 它是增强通道，
+/// 不影响 `/push/send` 已经回出去的 202。
+async fn deliver_background_push(
+    instance_id: &str,
+    event_id: &str,
+    device_id: &str,
+    token: &str,
+    env: &str,
+    payload: &Value,
+) {
+    let Some(client) = apns_client() else {
+        eprintln!(
+            "push: background skipped instance={instance_id} device={device_id} event={event_id:?} reason=apns-disabled"
+        );
+        return;
+    };
+    if let Err(error) = client.send_background(token, env, payload).await {
+        eprintln!(
+            "push: background send failed instance={instance_id} device={device_id} event={event_id:?} kind={} reason={error}",
+            error.kind()
+        );
     }
 }
 
@@ -2415,6 +2542,24 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
         assert_eq!(payload["aps"]["alert"]["title"], "完成");
         assert_eq!(payload["sessionId"], "sess-9");
         assert_eq!(payload["instanceId"], "inst-1");
+    }
+
+    /// 静默推送的载荷只有 `content-available` 与三个身份键：它不许变成一条可见通知。
+    #[test]
+    fn background_payload_carries_only_content_available_and_identity() {
+        let payload = build_background_payload("computer-1", "evt-1", "sess-9");
+        assert_eq!(payload["aps"], json!({ "content-available": 1 }));
+        assert_eq!(payload["sessionId"], "sess-9");
+        assert_eq!(payload["instanceId"], "computer-1");
+        assert_eq!(payload["eventId"], "evt-1");
+        // 混进 alert / sound / badge 任何一样，系统都会把它当成可见通知，用户就多收一条。
+        for key in ["alert", "sound", "badge"] {
+            assert!(payload["aps"].get(key).is_none(), "aps.{key} 不许写出");
+        }
+        // 老宿主没有 eventId：不写空键，与 alert 载荷同一套取舍。
+        let legacy = build_background_payload("computer-1", "", "sess-9");
+        assert!(legacy.get("eventId").is_none(), "空 eventId 不许写出");
+        assert_eq!(legacy["aps"], json!({ "content-available": 1 }));
     }
 
     /// 队列化之后一条通知多带两样：顶层 eventId（App 对账）与会话线程；折叠 id 是
@@ -3461,6 +3606,66 @@ ZatyTBhq0hz791WjzJSgGlDy4f2G6ebtWFSuiyyAY8TM4RUUQFuy8ygC
             Some("1700000900"),
             "普通提醒离线保留 15 分钟"
         );
+    }
+
+    /// 静默推送的头：push-type 是 background、priority 只能是 5（低优先级、不打断），
+    /// topic 仍是 App 的 bundle id，过期时刻按 5 分钟留。
+    #[test]
+    fn background_headers_use_the_background_push_type_and_low_priority() {
+        assert_eq!(BACKGROUND_EXPIRATION_SECS, 300, "5 分钟内没投出去就丢");
+        let headers = background_headers("com.dsh.mobile", 1_700_000_300);
+        let value = |name: &str| {
+            headers
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value("apns-topic"), Some("com.dsh.mobile"));
+        assert_eq!(value("apns-push-type"), Some("background"));
+        assert_eq!(value("apns-priority"), Some("5"));
+        assert_eq!(value("apns-expiration"), Some("1700000300"));
+        // 三条通道各用各的头：alert 与活动推送不许被静默推送改掉。
+        let alert = alert_headers("com.dsh.mobile", 1_700_000_000);
+        assert_eq!(alert[1].1, "alert");
+        let activity = live_activity_headers("com.dsh.mobile", 1_700_000_300);
+        assert_eq!(activity[1].1, "liveactivity");
+    }
+
+    /// 只有 completed / failed 才补静默推送，且只补 iOS 目标：鸿蒙 / 安卓没有这条通道。
+    #[tokio::test]
+    async fn background_pushes_are_scheduled_only_for_finished_ios_targets() {
+        let content =
+            NotificationContent::new("computer-1", "evt-1", "完成", "✓", "sess-9", "", "", None, None);
+        let ios = PushEntry {
+            token: "apns-token".into(),
+            platform: "ios".into(),
+            env: "production".into(),
+            updated_at: 1,
+            notification_preferences: json!({}),
+        };
+        let harmony = PushEntry {
+            token: "hms-token".into(),
+            platform: "harmony".into(),
+            env: "production".into(),
+            updated_at: 1,
+            notification_preferences: json!({}),
+        };
+        let targets = vec![
+            ("phone-1".to_string(), ios.clone()),
+            ("phone-2".to_string(), harmony.clone()),
+        ];
+        // 两台手机都在目标里，但只有那台 iOS 会被叫醒。
+        assert_eq!(schedule_background_pushes(&content, &targets, "completed"), 1);
+        assert_eq!(schedule_background_pushes(&content, &targets, "failed"), 1);
+        // 等你处理不是收尾：App 自己会更新，不补。
+        assert_eq!(schedule_background_pushes(&content, &targets, "pending"), 0);
+        assert_eq!(schedule_background_pushes(&content, &targets, ""), 0);
+        // 只有鸿蒙目标 / 没有目标：一条都不排。
+        assert_eq!(
+            schedule_background_pushes(&content, &[("phone-2".to_string(), harmony)], "completed"),
+            0
+        );
+        assert_eq!(schedule_background_pushes(&content, &[], "completed"), 0);
     }
 
     /// 结束推送的收尾：换环境成功就改记；苹果说不认这枚令牌就按值摘掉。
